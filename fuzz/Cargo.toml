@@ -1,0 +1,39 @@
+[package]
+name = "qdw-video-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+qdw-video = { path = "../crates/qdw-video" }
+qdw-video-software = { path = "../crates/qdw-video-software" }
+qdw-video-conformance = { path = "../crates/qdw-video-conformance" }
+
+# Not a member of the workspace: cargo-fuzz builds it on its own, with nightly.
+[workspace]
+
+[[bin]]
+name = "frames"
+path = "fuzz_targets/frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "levels"
+path = "fuzz_targets/levels.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "keyframes"
+path = "fuzz_targets/keyframes.rs"
+test = false
+doc = false
+bench = false
