@@ -37,9 +37,15 @@ fn obu_types(mut unit: &[u8]) -> Vec<u8> {
 
 /// Encode a few frames of `width`x`height` and check the stream with both decoders.
 fn encode(ten_bits: bool, width: u32, height: u32, lowest: f64) {
+    encode_at(ten_bits, width, height, 60, lowest);
+}
+
+/// The same, `framerate` frames a second: what the tiles depend on (A.3).
+fn encode_at(ten_bits: bool, width: u32, height: u32, framerate: u32, lowest: f64) {
     let settings = Settings {
         ten_bits,
         max_bitrate: 4_000_000,
+        framerate,
         ..Settings::new(Codec::Av1, 2_000_000)
     };
     let Some(mut encoder) = common::encoder(settings) else {
@@ -111,6 +117,13 @@ fn several_tiles() {
 }
 
 /// A new size starts a new sequence, with a key frame.
+/// 4K at 75 frames a second: two tile columns, past the minimum of one, for the decoders'
+/// parallelism (A.3), which the frame header says with increment_tile_cols_log2.
+#[test]
+fn more_tiles_than_the_minimum() {
+    encode_at(false, 3840, 2160, 75, 30.0);
+}
+
 #[test]
 fn a_size_change_starts_again() {
     let Some(mut encoder) = common::encoder(Settings::new(Codec::Av1, 2_000_000)) else {

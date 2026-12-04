@@ -110,22 +110,44 @@ pub struct Tiles {
     /// What the frame header says only when there is more than one tile: the bytes of each
     /// tile's size, less one.
     pub size_bytes_minus_1: u32,
-    /// The largest values `increment_tile_cols_log2` and `increment_tile_rows_log2` can
-    /// reach: the frame header writes no flag when the count is there already.
+    /// The luma samples of the largest tile, cropped to the frame: what A.3 bounds with the
+    /// frame rate.
+    pub largest: u64,
+    /// The width and height of the narrowest and the shortest tile, cropped to the frame.
+    pub smallest: (u32, u32),
+    /// Where `increment_tile_cols_log2` and `increment_tile_rows_log2` start from, and the
+    /// largest values they can reach: the frame header writes no flag when the count is there
+    /// already.
+    min_cols_log2: u32,
+    min_tiles_log2: u32,
     max_cols_log2: u32,
     max_rows_log2: u32,
 }
 
+/// `matrix_coefficients` of the identity matrix (6.4.2).
+const MC_IDENTITY: u8 = 0;
+
+/// A.3: MaxTileSizeInLumaSamples * NumFrameHeadersSec is at most this (4096x2176 at 60 frames
+/// a second, plus 10 %), with no temporal layers (TemporalParallelNum = Den = 1).
+const MAX_TILE_RATE: u64 = 588_251_136;
+
 impl Tiles {
-    fn new(sb_cols: u32, sb_rows: u32, size_bytes_minus_1: u32) -> Self {
+    /// The tiles of a `width`x`height` frame of `sb_cols` by `sb_rows` superblocks, coded
+    /// `framerate` times a second: as few as 5.9.15 allows, then more columns, then more rows,
+    /// until no tile is larger than maxTileAreaSb (6.8.14) and the largest one, `framerate`
+    /// times a second, stays within A.3's bound for decoders' parallelism.
+    fn new(
+        (width, height): (u32, u32),
+        (sb_cols, sb_rows): (u32, u32),
+        size_bytes_minus_1: u32,
+        framerate: u32,
+    ) -> Self {
         let max_tile_width_sb = MAX_TILE_WIDTH >> SB_SIZE_LOG2;
         let max_tile_area_sb = MAX_TILE_AREA >> (2 * SB_SIZE_LOG2);
         let min_cols_log2 = tile_log2(max_tile_width_sb, sb_cols);
         let max_cols_log2 = tile_log2(1, sb_cols.min(MAX_TILE_COLS));
         let max_rows_log2 = tile_log2(1, sb_rows.min(MAX_TILE_ROWS));
         let min_tiles_log2 = min_cols_log2.max(tile_log2(max_tile_area_sb, sb_rows * sb_cols));
-        let cols_log2 = min_cols_log2;
-        let rows_log2 = min_tiles_log2.saturating_sub(cols_log2);
         // Equal tiles, the last one with what remains.
         let split = |count: u32, log2: u32| -> Vec<u32> {
             let size = (count + (1 << log2) - 1) >> log2;
@@ -134,14 +156,43 @@ impl Tiles {
                 .map(|start| size.min(count - start))
                 .collect()
         };
-        Self {
-            cols_log2,
-            rows_log2,
-            widths: split(sb_cols, cols_log2),
-            heights: split(sb_rows, rows_log2),
-            size_bytes_minus_1,
-            max_cols_log2,
-            max_rows_log2,
+        // The pixels of each tile along one side, cropped to the frame: the first is the
+        // largest, the last the smallest.
+        let cropped = |sizes: &[u32], pixels: u32| -> (u32, u32) {
+            let first = (sizes[0] << SB_SIZE_LOG2).min(pixels);
+            let last_start: u32 = sizes[..sizes.len() - 1].iter().sum::<u32>() << SB_SIZE_LOG2;
+            (first, pixels - last_start.min(pixels))
+        };
+        let (mut cols_log2, mut rows_log2) =
+            (min_cols_log2, min_tiles_log2.saturating_sub(min_cols_log2));
+        loop {
+            let (widths, heights) = (split(sb_cols, cols_log2), split(sb_rows, rows_log2));
+            let (widest, narrowest) = cropped(&widths, width);
+            let (tallest, shortest) = cropped(&heights, height);
+            let largest = u64::from(widest) * u64::from(tallest);
+            let fits = widths[0] * heights[0] <= max_tile_area_sb
+                && largest * u64::from(framerate) <= MAX_TILE_RATE;
+            if fits || (cols_log2 >= max_cols_log2 && rows_log2 >= max_rows_log2) {
+                // Past the most tiles the frame can take, `level_of` finds no level.
+                return Self {
+                    cols_log2,
+                    rows_log2,
+                    widths,
+                    heights,
+                    size_bytes_minus_1,
+                    largest,
+                    smallest: (narrowest, shortest),
+                    min_cols_log2,
+                    min_tiles_log2,
+                    max_cols_log2,
+                    max_rows_log2,
+                };
+            }
+            if cols_log2 < max_cols_log2 {
+                cols_log2 += 1;
+            } else {
+                rows_log2 += 1;
+            }
         }
     }
 
@@ -152,11 +203,17 @@ impl Tiles {
     /// `tile_info()` (5.9.15), uniform spacing.
     fn write(&self, w: &mut BitWriter) {
         w.flag(true); // uniform_tile_spacing_flag
-        // increment_tile_cols_log2: the minimum is kept.
+        // increment_tile_cols_log2: 1 up to TileColsLog2, then 0 unless at the maximum.
+        for _ in self.min_cols_log2..self.cols_log2 {
+            w.flag(true);
+        }
         if self.cols_log2 < self.max_cols_log2 {
             w.flag(false);
         }
-        // increment_tile_rows_log2.
+        // increment_tile_rows_log2, from minLog2TileRows = Max(minLog2Tiles - TileColsLog2, 0).
+        for _ in self.min_tiles_log2.saturating_sub(self.cols_log2)..self.rows_log2 {
+            w.flag(true);
+        }
         if self.rows_log2 < self.max_rows_log2 {
             w.flag(false);
         }
@@ -238,28 +295,39 @@ pub struct FrameHeader {
 }
 
 impl Sequence {
-    /// A sequence of `width`x`height` frames, cut in tiles of `tile_size_bytes_minus_1`
-    /// size bytes; its level is still to set.
+    /// A sequence of `width`x`height` frames, `framerate` a second, cut in tiles of
+    /// `tile_size_bytes_minus_1` size bytes; its level is still to set. The identity matrix
+    /// is refused: profile 0 is 4:2:0, which it does not allow (6.4.2).
     pub fn new(
         ten_bits: bool,
-        width: u32,
-        height: u32,
+        (width, height): (u32, u32),
+        framerate: u32,
         colour: Colour,
         tile_size_bytes_minus_1: u32,
-    ) -> Self {
+    ) -> crate::Result<Self> {
+        if colour.matrix == MC_IDENTITY {
+            return Err(crate::Error::Unsupported(
+                "AV1 4:2:0 with the identity matrix".into(),
+            ));
+        }
         // MiCols and MiRows (5.9.9), then superblocks (5.9.15).
         let mi_cols = 2 * width.div_ceil(8);
         let mi_rows = 2 * height.div_ceil(8);
         let sb_cols = (mi_cols + (1 << SB_SHIFT) - 1) >> SB_SHIFT;
         let sb_rows = (mi_rows + (1 << SB_SHIFT) - 1) >> SB_SHIFT;
-        Self {
+        Ok(Self {
             ten_bits,
             width,
             height,
             level_idx: 0,
             colour,
-            tiles: Tiles::new(sb_cols, sb_rows, tile_size_bytes_minus_1),
-        }
+            tiles: Tiles::new(
+                (width, height),
+                (sb_cols, sb_rows),
+                tile_size_bytes_minus_1,
+                framerate,
+            ),
+        })
     }
 
     /// The bits that hold `frame_width_minus_1` and `frame_height_minus_1`.
@@ -317,7 +385,8 @@ impl Sequence {
         w.bits(u64::from(self.colour.primaries), 8); // color_primaries
         w.bits(u64::from(self.colour.transfer), 8); // transfer_characteristics
         w.bits(u64::from(self.colour.matrix), 8); // matrix_coefficients
-        // Not the identity matrix: the range, then, in 4:2:0, where the chroma samples are.
+        // Not the identity matrix (`Sequence::new`): the range, then, in 4:2:0, where the chroma
+        // samples are.
         w.flag(self.colour.full_range); // color_range
         w.bits(0, 2); // chroma_sample_position: CSP_UNKNOWN
         w.flag(false); // separate_uv_delta_q
@@ -451,6 +520,13 @@ struct Level {
     /// MaxTiles, MaxTileCols.
     tiles: usize,
     tile_cols: usize,
+}
+
+impl Level {
+    /// MaxHeaderRate: 150 frame headers a second up to level 3.3, 300 from 4.0 (A.3).
+    fn header_rate(&self) -> u32 {
+        if self.seq_level_idx < 8 { 150 } else { 300 }
+    }
 }
 
 /// A row of A.3's tables, in their order.
@@ -589,15 +665,28 @@ const LEVELS: [Level; 14] = [
 
 /// The lowest level (`seq_level_idx`) of the Main tier that allows the frames of `sequence`,
 /// this many a second, at up to `bitrate` bit/s (A.3, profile 0); none when even the highest
-/// does not.
+/// does not, or when the frames break a constraint of every level (a side under 16, a tile
+/// under 8 or too large for the frame rate).
 pub fn level_of(sequence: &Sequence, framerate: u32, bitrate: u64) -> Option<u8> {
     let (width, height) = (sequence.width, sequence.height);
+    let tiles = &sequence.tiles;
+    if width < 16
+        || height < 16
+        || tiles.smallest.0 < 8
+        || tiles.smallest.1 < 8
+        || tiles.largest * u64::from(framerate) > MAX_TILE_RATE
+    {
+        return None;
+    }
     let samples = u64::from(width) * u64::from(height);
     let rate = samples * u64::from(framerate);
+    let tile_rate = tiles.count() as u64 * u64::from(framerate);
     LEVELS
         .iter()
         .find(|l| {
-            samples <= l.picture
+            framerate <= l.header_rate()
+                && tile_rate <= l.tiles as u64 * 120
+                && samples <= l.picture
                 && width <= l.width
                 && height <= l.height
                 && rate <= l.shown
@@ -648,17 +737,23 @@ mod tests {
     #[test]
     fn tiles_follow_the_limits() {
         // 1080p: 30x17 superblocks, one tile.
-        let one = Sequence::new(false, 1920, 1080, COLOUR, 3).tiles;
+        let one = Sequence::new(false, (1920, 1080), 60, COLOUR, 3)
+            .unwrap()
+            .tiles;
         assert_eq!((one.widths.len(), one.heights.len()), (1, 1));
         assert_eq!((one.widths[0], one.heights[0]), (30, 17));
         // 8192x4320: 128x68 superblocks, wider than a tile may be (64 superblocks) and
         // larger than its area (2304): two columns, two rows.
-        let four = Sequence::new(false, 8192, 4320, COLOUR, 3).tiles;
+        let four = Sequence::new(false, (8192, 4320), 60, COLOUR, 3)
+            .unwrap()
+            .tiles;
         assert_eq!((four.cols_log2, four.rows_log2), (1, 1));
         assert_eq!(four.widths, [64, 64]);
         assert_eq!(four.heights, [34, 34]);
         // 3440x1440: 54x23 superblocks, within both limits.
-        let wide = Sequence::new(false, 3440, 1440, COLOUR, 3).tiles;
+        let wide = Sequence::new(false, (3440, 1440), 60, COLOUR, 3)
+            .unwrap()
+            .tiles;
         assert_eq!(wide.count(), 1);
     }
 
@@ -666,7 +761,7 @@ mod tests {
     fn levels() {
         let level_of = |width, height, framerate, bitrate| {
             super::level_of(
-                &Sequence::new(false, width, height, COLOUR, 3),
+                &Sequence::new(false, (width, height), framerate, COLOUR, 3).unwrap(),
                 framerate,
                 bitrate,
             )
@@ -681,12 +776,58 @@ mod tests {
         assert_eq!(level_of(1920, 1080, 60, 25_000_000), Some(12));
         assert_eq!(level_of(3440, 1440, 30, 10_000_000), Some(12));
         assert_eq!(level_of(20000, 100, 1, 0), None);
+        // Under 16 pixels a side, no level.
+        assert_eq!(level_of(8, 8, 30, 100_000), None);
+        assert_eq!(level_of(16, 16, 30, 100_000), Some(0));
+        // Over 150 frame headers a second, level 4.0 at least, whatever the size.
+        assert_eq!(level_of(640, 320, 150, 1_000_000), Some(5));
+        assert_eq!(level_of(640, 320, 155, 1_000_000), Some(8));
+        // 4K at 75 frames a second: level 5.2, in two tiles for the decoders' parallelism
+        // (A.3).
+        assert_eq!(level_of(3840, 2160, 75, 10_000_000), Some(14));
+    }
+
+    /// More tiles than the minimum where one would be too large for the frame rate, or past
+    /// maxTileAreaSb once rounded; the tile_info that says so.
+    #[test]
+    fn tiles_for_parallelism_and_area() {
+        // 4K: one tile up to 70 frames a second, two columns at 75.
+        let tiles = |size, framerate| {
+            Sequence::new(false, size, framerate, COLOUR, 3)
+                .unwrap()
+                .tiles
+        };
+        assert_eq!(tiles((3840, 2160), 60).count(), 1);
+        let fast = tiles((3840, 2160), 75);
+        assert_eq!((fast.cols_log2, fast.rows_log2), (1, 0));
+        assert_eq!(fast.widths, [30, 30]);
+        assert!(fast.largest * 75 <= MAX_TILE_RATE);
+        // 63x73 superblocks: the minimum (one column, two rows) gives tiles of 63x37 = 2331
+        // superblocks, over 2304: two columns.
+        let odd = tiles((4032, 4640), 30);
+        assert!(odd.widths[0] * odd.heights[0] <= 2304);
+        // tile_info as 5.9.15 reads it back:
+        let mut w = BitWriter::new();
+        fast.write(&mut w);
+        let bytes = w.into_bytes();
+        // uniform_tile_spacing_flag 1, increment_tile_cols_log2 1 then 0, increment_tile_rows_log2 0,
+        // context_update_tile_id (1 bit) 0, tile_size_bytes_minus_1 (2 bits) 3.
+        assert_eq!(read(&bytes, 0, 7), 0b110_0011);
+    }
+
+    #[test]
+    fn identity_matrix_is_refused() {
+        let identity = Colour {
+            matrix: 0,
+            ..COLOUR
+        };
+        assert!(Sequence::new(false, (1920, 1080), 60, identity, 3).is_err());
     }
 
     /// The sequence header's fields, read back at their place.
     #[test]
     fn sequence_header() {
-        let mut sequence = Sequence::new(true, 1920, 1080, COLOUR, 3);
+        let mut sequence = Sequence::new(true, (1920, 1080), 60, COLOUR, 3).unwrap();
         sequence.level_idx = 9;
         let unit = sequence.header();
         // OBU_SEQUENCE_HEADER with its size, which is the rest.
@@ -721,7 +862,7 @@ mod tests {
     /// The offsets point at the fields they name, and the size field holds the rest.
     #[test]
     fn frame_header_offsets() {
-        let sequence = Sequence::new(false, 1920, 1080, COLOUR, 3);
+        let sequence = Sequence::new(false, (1920, 1080), 60, COLOUR, 3).unwrap();
         for key in [true, false] {
             let frame = Frame {
                 key,
