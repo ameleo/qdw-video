@@ -21,6 +21,8 @@ pub fn libvpx_version() -> String {
 /// An encoder of one video stream on the CPU: VP9, with libvpx.
 pub struct CpuEncoder {
     settings: Settings,
+    /// The highest bitrate it may be set to: [`Settings::ceiling`] of the settings it opened with.
+    ceiling: u32,
     encoder: Option<vpx::Vpx>,
 }
 
@@ -32,10 +34,14 @@ impl CpuEncoder {
                 settings.codec
             )));
         }
-        if settings.bitrate == 0 {
-            return Err(Error::Unsupported("no bitrate".into()));
+        settings.validate()?;
+        if settings.ten_bits {
+            return Err(Error::Unsupported(
+                "VP9 in 10 bits on the CPU (profiles 2 and 3)".into(),
+            ));
         }
         Ok(Self {
+            ceiling: settings.ceiling(),
             settings,
             encoder: None,
         })
@@ -44,19 +50,7 @@ impl CpuEncoder {
 
 impl VideoEncoder for CpuEncoder {
     fn encode(&mut self, frame: &Frame<'_>, keyframe: bool) -> Result<Packet> {
-        if frame.width == 0 || frame.height == 0 {
-            return Err(Error::Frame("no pixels".into()));
-        }
-        let needed = frame.stride * (frame.height as usize - 1) + frame.width as usize * 4;
-        if frame.stride < frame.width as usize * 4 || frame.pixels.len() < needed {
-            return Err(Error::Frame(format!(
-                "{} bytes of pixels in rows of {}, for {}x{}",
-                frame.pixels.len(),
-                frame.stride,
-                frame.width,
-                frame.height
-            )));
-        }
+        frame.validate()?;
         let new = self
             .encoder
             .as_ref()
@@ -77,7 +71,7 @@ impl VideoEncoder for CpuEncoder {
     }
 
     fn set_bitrate(&mut self, bitrate: u32) -> Result<()> {
-        self.settings.bitrate = bitrate.max(1);
+        self.settings.bitrate = bitrate.clamp(1, self.ceiling);
         match &mut self.encoder {
             Some(encoder) => encoder.set_bitrate(self.settings.bitrate),
             None => Ok(()),

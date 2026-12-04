@@ -4,7 +4,6 @@
 //! video processing. Pixels in GPU memory, or any memory a DMA-BUF exports, are read where
 //! they are; pixels in the process's memory are copied to GPU memory first.
 
-use std::cell::OnceCell;
 use std::sync::Arc;
 
 use crate::va::{self, Buffer, Config, Context, Display, Surface, sys};
@@ -22,7 +21,7 @@ pub(crate) struct Converter {
     _config: Config,
     /// Where a frame in the process's memory is copied to, the size of the coded picture:
     /// made with the first such frame.
-    rgb: OnceCell<Surface>,
+    rgb: Option<Surface>,
     format: PixelFormat,
     width: u32,
     height: u32,
@@ -53,7 +52,7 @@ impl Converter {
             display: display.clone(),
             context,
             _config: config,
-            rgb: OnceCell::new(),
+            rgb: None,
             format,
             width,
             height,
@@ -81,8 +80,9 @@ impl Converter {
 
     /// Convert `frame`, in the process's memory, into `target`, a YUV surface of the coded
     /// picture's size.
-    pub fn convert(&self, frame: &Frame<'_>, target: &Surface) -> Result<()> {
-        let rgb = self.upload(frame)?;
+    pub fn convert(&mut self, frame: &Frame<'_>, target: &Surface) -> Result<()> {
+        self.upload(frame)?;
+        let rgb = self.rgb.as_ref().expect("the upload made the RGB surface");
         // The whole surface: the frame, and its edges repeated up to the coded size. The
         // upload put the rows top down.
         self.process(rgb, None, false, target)
@@ -156,40 +156,27 @@ impl Converter {
     /// Copy the frame to the RGB surface. Beyond the frame, up to the coded picture's size,
     /// the last column and the last row are repeated: what costs the encoder the least, and
     /// what shows if a decoder shows more than the frame (an odd size in 4:2:0).
-    fn upload(&self, frame: &Frame<'_>) -> Result<&Surface> {
+    fn upload(&mut self, frame: &Frame<'_>) -> Result<()> {
+        // The frame was validated (`Frame::validate`) and is of the converter's size: every
+        // row below is within `frame.pixels`.
         let width = self.width as usize * PIXEL;
         let rows = self.height as usize;
-        if frame.stride < width {
-            return Err(Error::Frame(format!(
-                "rows of {} bytes for {} pixels",
-                frame.stride, self.width
-            )));
+        if self.rgb.is_none() {
+            // The alpha byte, when the format has one, is not looked at.
+            self.rgb = Some(Surface::new(
+                &self.display,
+                sys::VA_RT_FORMAT_RGB32,
+                self.layouts()[0],
+                self.coded_width,
+                self.coded_height,
+            )?);
         }
-        let needed = frame.stride * (rows - 1) + width;
-        if frame.pixels.len() < needed {
-            return Err(Error::Frame(format!(
-                "{} bytes of pixels, {needed} needed",
-                frame.pixels.len()
-            )));
-        }
-        let rgb = match self.rgb.get() {
-            Some(rgb) => rgb,
-            None => {
-                // The alpha byte, when the format has one, is not looked at.
-                let surface = Surface::new(
-                    &self.display,
-                    sys::VA_RT_FORMAT_RGB32,
-                    self.layouts()[0],
-                    self.coded_width,
-                    self.coded_height,
-                )?;
-                self.rgb.get_or_init(|| surface)
-            }
-        };
+        let layouts = self.layouts();
         let coded_width = self.coded_width as usize * PIXEL;
         let coded_rows = self.coded_height as usize;
+        let rgb = self.rgb.as_mut().expect("made above");
         rgb.write(|mapped| {
-            if !self.layouts().contains(&mapped.fourcc) {
+            if !layouts.contains(&mapped.fourcc) {
                 return Err(Error::Unsupported(format!(
                     "the GPU keeps RGB surfaces as {}, not as asked",
                     String::from_utf8_lossy(&mapped.fourcc.to_le_bytes())
@@ -221,6 +208,6 @@ impl Converter {
             }
             Ok(())
         })??;
-        Ok(rgb)
+        Ok(())
     }
 }

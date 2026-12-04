@@ -360,36 +360,55 @@ impl Surface {
         })
     }
 
-    /// Give `write` the surface's own memory, to fill it.
-    pub fn write<R>(&self, write: impl FnOnce(Mapped<'_>) -> R) -> Result<R> {
+    /// Give `write` the surface's own memory, to fill it. `&mut self`: no other mapping of
+    /// the surface lives meanwhile, so the slice it gets is its own.
+    pub fn write<R>(&mut self, write: impl FnOnce(Mapped<'_>) -> R) -> Result<R> {
         let mut image = sys::VAImage::default();
         // SAFETY: our surface, and an image to describe it.
         check("vaDeriveImage", unsafe {
             sys::vaDeriveImage(self.display.raw, self.id, &mut image)
         })?;
+        // Unmapped and destroyed when dropped, a panic of `write` included.
+        let mut derived = Derived {
+            display: &self.display,
+            image,
+            mapped: false,
+        };
         let mut memory = ptr::null_mut();
-        // SAFETY: the image's buffer, mapped until vaUnmapBuffer below.
-        let mapped = check("vaMapBuffer", unsafe {
-            sys::vaMapBuffer(self.display.raw, image.buf, &mut memory)
-        });
-        let result = mapped.map(|()| {
-            // SAFETY: the mapping holds `data_size` bytes, which nothing else uses meanwhile.
-            let data = unsafe {
-                std::slice::from_raw_parts_mut(memory.cast::<u8>(), image.data_size as usize)
-            };
-            let written = write(Mapped {
-                data,
-                fourcc: image.format.fourcc,
-                offset: image.offsets[0] as usize,
-                pitch: image.pitches[0] as usize,
-            });
-            // SAFETY: mapped above; the slice is gone.
-            unsafe { sys::vaUnmapBuffer(self.display.raw, image.buf) };
-            written
-        });
-        // SAFETY: the image derived above.
-        unsafe { sys::vaDestroyImage(self.display.raw, image.image_id) };
-        result
+        // SAFETY: the image's buffer, mapped until `derived` is dropped.
+        check("vaMapBuffer", unsafe {
+            sys::vaMapBuffer(self.display.raw, derived.image.buf, &mut memory)
+        })?;
+        derived.mapped = true;
+        // SAFETY: the mapping holds `data_size` bytes, which nothing else uses until it is
+        // unmapped: the surface is borrowed mutably, and the slice does not outlive `write`.
+        let data = unsafe {
+            std::slice::from_raw_parts_mut(memory.cast::<u8>(), derived.image.data_size as usize)
+        };
+        Ok(write(Mapped {
+            data,
+            fourcc: derived.image.format.fourcc,
+            offset: derived.image.offsets[0] as usize,
+            pitch: derived.image.pitches[0] as usize,
+        }))
+    }
+}
+
+/// An image derived from a surface, mapped or not: unmapped and destroyed when dropped.
+struct Derived<'a> {
+    display: &'a Display,
+    image: sys::VAImage,
+    mapped: bool,
+}
+
+impl Drop for Derived<'_> {
+    fn drop(&mut self) {
+        if self.mapped {
+            // SAFETY: mapped in `Surface::write`; the slice given out is gone.
+            unsafe { sys::vaUnmapBuffer(self.display.raw, self.image.buf) };
+        }
+        // SAFETY: the image derived in `Surface::write`, destroyed once.
+        unsafe { sys::vaDestroyImage(self.display.raw, self.image.image_id) };
     }
 }
 
@@ -607,6 +626,7 @@ impl Buffer {
         })?;
         let mut frame = Vec::new();
         let mut overflow = false;
+        let mut corrupt = false;
         let mut segment = memory.cast::<sys::VACodedBufferSegment>();
         while !segment.is_null() {
             // SAFETY: a coded buffer maps to a list of segments, each with `size` bytes at
@@ -614,6 +634,7 @@ impl Buffer {
             unsafe {
                 let s = &*segment;
                 overflow |= s.status & sys::VA_CODED_BUF_STATUS_SLICE_OVERFLOW_MASK != 0;
+                corrupt |= s.status & sys::VA_CODED_BUF_STATUS_BAD_BITSTREAM != 0;
                 if !s.buf.is_null() {
                     frame.extend_from_slice(std::slice::from_raw_parts(
                         s.buf.cast::<u8>(),
@@ -627,6 +648,15 @@ impl Buffer {
         unsafe { sys::vaUnmapBuffer(self.display.raw, self.id) };
         if overflow {
             return Err(Error::Overflow);
+        }
+        // va.h: "the bitstream is bad or corrupt". Every following frame would be predicted
+        // from it: the error makes the next one a keyframe.
+        if corrupt {
+            return Err(Error::Driver {
+                call: "the coded buffer",
+                status: sys::VA_CODED_BUF_STATUS_BAD_BITSTREAM as i32,
+                message: "the driver marks the frame as corrupt".into(),
+            });
         }
         Ok(frame)
     }
