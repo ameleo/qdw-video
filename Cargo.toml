@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MPL-2.0"
@@ -11,9 +11,9 @@ repository = "https://github.com/ameleo/qdw-video"
 publish = false
 
 [workspace.dependencies]
-qdw-video = { path = "crates/qdw-video", version = "0.1.0" }
-qdw-video-software = { path = "crates/qdw-video-software", version = "0.1.0" }
-qdw-video-vaapi = { path = "crates/qdw-video-vaapi", version = "0.1.0" }
+qdw-video = { path = "crates/qdw-video", version = "0.2.0" }
+qdw-video-software = { path = "crates/qdw-video-software", version = "0.2.0" }
+qdw-video-vaapi = { path = "crates/qdw-video-vaapi", version = "0.2.0" }
 bindgen = "0.73"
 pkg-config = "0.3"
 rustix = "1"
