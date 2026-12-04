@@ -41,13 +41,55 @@ encoder.set_bitrate(6_000_000)?;
 | VP9 | VA-API, low-power encoder | 4:2:0, 4:4:4 | 8 bits | the driver's | libvpx, FFmpeg |
 | VP9 | CPU, libvpx (`CpuEncoder`) | 4:2:0, 4:4:4 | 8 bits | libvpx's | libvpx, FFmpeg |
 
-On the GPU, checked on an Intel Arc A380 (iHD 25.2.6). A frame in a DMA-BUF (`Encoder::import`)
-is read by the GPU where it is; a frame in memory is copied to GPU memory first. Either is
+On the GPU, a frame in a DMA-BUF (`Encoder::import`) is read by the GPU where it is; a frame in memory is copied to GPU memory first. Either is
 converted to YUV by the GPU's video processing (BT.601, limited range), then coded. On the
 CPU, the conversion is the same, on several threads.
 
 Measured at 3440x1440: HEVC 4:4:4 from memory, about 10 ms a frame on the A380, 2 of them the
 copy; VP9 4:4:4 about 20 ms on the A380, 40 to 50 on the CPU (five or six cores).
+
+## Hardware support
+
+A backend may be merged without the project owning the hardware it runs on. What each
+combination of hardware, driver, codec, chroma and depth has been through is shown here, with
+who checked it, so that "supported" always says how far.
+
+| Level | What it means |
+|---|---|
+| implemented | The code exists and builds in CI; it has not been run on this hardware. |
+| smoke-tested | [`qdw-video-report`](#reporting-your-hardware) encodes on this hardware, but not every check passes. |
+| conformance | `qdw-video-report` passes every check: a keyframe on request and only then, a bitrate change followed (noise at 8 then 2 Mbit/s), the stream decoded by a reference decoder (dav1d, libaom, FFmpeg's HEVC, libvpx) at 35 dB or more in luma and chroma. |
+| stable | Conformance, and in daily use by the maintainers through a release. |
+
+### Checked
+
+| Hardware | Driver, system | AV1 | HEVC | VP9 | Checked by |
+|---|---|---|---|---|---|
+| Intel Arc A380 (PCI 8086:56a5) | iHD 25.2.6, VA-API 1.22, Rocky Linux 10.3 | conformance: 4:2:0, 8 and 10 bits | conformance: 4:2:0 and 4:4:4, 8 and 10 bits | conformance: 4:2:0 and 4:4:4, 8 bits | maintainers, 2026-12-04 |
+| AMD GPUs | Mesa radeonsi, VA-API | implemented | implemented | implemented | no report yet |
+| CPU, x86-64 (Intel Core i5-13400F) | libvpx 1.14.1, Rocky Linux 10.3 | — | — | conformance: 4:2:0 and 4:4:4, 8 bits | maintainers, 2026-12-04 |
+
+No combination is `stable` yet. NVIDIA GPUs need the NVENC backend, which does not exist yet
+([Not there yet](#not-there-yet)).
+
+### Reporting your hardware
+
+On a machine with the development files of libva and libvpx, and FFmpeg for the reference
+decoders:
+
+```sh
+cargo run --release -p qdw-video-conformance --bin qdw-video-report > report.md
+```
+
+It takes about a minute per GPU, and prints the system (OS, kernel, CPU, the GPU's PCI id,
+its driver, the versions of VA-API, libvpx and FFmpeg), then a row for each codec, chroma and
+depth: whether the driver announces it, whether it encodes, each check, the time to encode a
+1080p frame (mean, 95th and 99th percentiles), and the level reached. Paste `report.md` into a
+[hardware report](https://github.com/ameleo/qdw-video/issues/new?template=hardware_report.yml);
+the table above takes its results, with a link to it.
+
+A report is a witness, not a proof: it says what the tool measured on one machine, with one
+driver. A result that differs from the table is worth reporting too.
 
 ## Not there yet
 

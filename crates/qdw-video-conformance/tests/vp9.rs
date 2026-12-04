@@ -9,29 +9,8 @@ mod common;
 
 use common::{check_quality, decoded, picture};
 use qdw_video::{Codec, Frame, PixelFormat, Settings, VideoEncoder};
+use qdw_video_conformance::ivf;
 use qdw_video_software::CpuEncoder;
-
-/// The frames in an IVF file, the container FFmpeg reads VP9 from: a 32-byte header, then
-/// each frame behind its size and its timestamp.
-fn ivf(frames: &[Vec<u8>], width: u32, height: u32) -> Vec<u8> {
-    let mut file = Vec::new();
-    file.extend_from_slice(b"DKIF");
-    file.extend_from_slice(&0u16.to_le_bytes()); // version
-    file.extend_from_slice(&32u16.to_le_bytes()); // header size
-    file.extend_from_slice(b"VP90");
-    file.extend_from_slice(&(width as u16).to_le_bytes());
-    file.extend_from_slice(&(height as u16).to_le_bytes());
-    file.extend_from_slice(&30u32.to_le_bytes()); // timebase denominator
-    file.extend_from_slice(&1u32.to_le_bytes()); // numerator
-    file.extend_from_slice(&(frames.len() as u32).to_le_bytes());
-    file.extend_from_slice(&0u32.to_le_bytes());
-    for (index, frame) in frames.iter().enumerate() {
-        file.extend_from_slice(&(frame.len() as u32).to_le_bytes());
-        file.extend_from_slice(&(index as u64).to_le_bytes());
-        file.extend_from_slice(frame);
-    }
-    file
-}
 
 /// `frame_type` and `show_frame` of a VP9 frame's uncompressed header (VP9 bitstream
 /// specification 6.2), for profiles 0 and 1: after frame_marker (2 bits), the profile (2),

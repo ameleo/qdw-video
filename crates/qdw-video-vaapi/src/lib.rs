@@ -172,6 +172,12 @@ impl Gpu {
             .collect()
     }
 
+    /// The version of the VA-API that libva implements, as `vaInitialize` gives it: major,
+    /// minor.
+    pub fn va_version(&self) -> (i32, i32) {
+        self.display.version()
+    }
+
     /// Whether the GPU encodes `codec` in this chroma and depth.
     pub fn encodes(&self, codec: Codec, full_chroma: bool, ten_bits: bool) -> bool {
         encodes(&self.display, codec, full_chroma, ten_bits)

@@ -51,6 +51,8 @@ fn check(call: &'static str, status: sys::VAStatus) -> Result<()> {
 /// A GPU, through its DRM render node.
 pub struct Display {
     raw: sys::VADisplay,
+    /// The version of the VA-API the library implements: major, minor.
+    version: (i32, i32),
     /// The render node, which the display uses until it is terminated.
     _node: File,
 }
@@ -84,7 +86,11 @@ impl Display {
             unsafe { sys::vaTerminate(raw) };
             return Err(error);
         }
-        Ok(Arc::new(Self { raw, _node: file }))
+        Ok(Arc::new(Self {
+            raw,
+            version: (major, minor),
+            _node: file,
+        }))
     }
 
     /// The render nodes of this host, in order.
@@ -102,6 +108,11 @@ impl Display {
             .collect();
         nodes.sort();
         nodes
+    }
+
+    /// The version of the VA-API the library implements: major, minor.
+    pub fn version(&self) -> (i32, i32) {
+        self.version
     }
 
     /// The driver's name and version.

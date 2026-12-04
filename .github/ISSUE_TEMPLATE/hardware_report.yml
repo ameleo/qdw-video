@@ -1,0 +1,29 @@
+name: Hardware report
+description: What qdw-video-report measured on your hardware, for the hardware support table.
+labels: [hardware-report]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Run `cargo run --release -p qdw-video-conformance --bin qdw-video-report > report.md`
+        (see "Reporting your hardware" in the README) and paste `report.md` below, unchanged.
+  - type: input
+    id: model
+    attributes:
+      label: GPU model
+      description: The report gives its PCI id and driver, not its commercial name.
+      placeholder: Intel Arc A380, AMD Radeon RX 7600...
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Report
+      description: The whole of `report.md`, as the tool wrote it.
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
+      description: Firmware or kernel parameters that matter, a result you did not expect, what you use the encoder for.

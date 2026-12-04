@@ -13,6 +13,11 @@ mod yuv;
 
 pub use qdw_video::{Codec, Error, Frame, Packet, PixelFormat, Result, Settings, VideoEncoder};
 
+/// The version of the libvpx this program runs with: `1.14.1`.
+pub fn libvpx_version() -> String {
+    vpx::version()
+}
+
 /// An encoder of one video stream on the CPU: VP9, with libvpx.
 pub struct CpuEncoder {
     settings: Settings,
