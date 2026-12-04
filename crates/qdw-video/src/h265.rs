@@ -84,6 +84,17 @@ impl Profile {
         }
     }
 
+    /// `CpbVclFactor` (A.4.2, table A.9 for Main and Main 10, A.3.5 for the format range
+    /// extensions profiles): what multiplies a level's MaxBR. With
+    /// `general_lower_bit_rate_constraint_flag` set, as written here, HbrFactor is 1.
+    pub fn cpb_vcl_factor(self) -> u64 {
+        match self {
+            Self::Main | Self::Main10 => 1000,
+            Self::Main444 => 2000,
+            Self::Main444Ten => 2500,
+        }
+    }
+
     /// `chroma_format_idc` (table 6-1).
     fn chroma_format_idc(self) -> u32 {
         if self.full_chroma() { 3 } else { 1 }
@@ -442,10 +453,16 @@ const LEVELS: [(u8, u64, u64, u64); 13] = [
 ];
 
 /// The lowest level (`general_level_idc`) of the Main tier that allows coded pictures of
-/// this size, this many a second, at up to `bitrate` bit/s (A.4.1, A.4.2); none when even
-/// the highest does not. The bitrate limit taken is the Main profile's, the lowest of the
-/// profiles'.
-pub fn level(width: u32, height: u32, framerate: u32, bitrate: u64) -> Option<u8> {
+/// this size, this many a second, at up to `bitrate` bit/s in `profile` (A.4.1, A.4.2);
+/// none when even the highest does not. The bitrate limit is the level's MaxBR times the
+/// profile's CpbVclFactor ([`Profile::cpb_vcl_factor`]).
+pub fn level(
+    profile: Profile,
+    width: u32,
+    height: u32,
+    framerate: u32,
+    bitrate: u64,
+) -> Option<u8> {
     let samples = u64::from(width) * u64::from(height);
     let side = u64::from(width.max(height));
     LEVELS
@@ -455,7 +472,7 @@ pub fn level(width: u32, height: u32, framerate: u32, bitrate: u64) -> Option<u8
                 // Neither side longer than Sqrt( MaxLumaPs * 8 ).
                 && side * side <= max_picture * 8
                 && samples * u64::from(framerate) <= max_rate
-                && bitrate <= max_bitrate * 1000
+                && bitrate <= max_bitrate * profile.cpb_vcl_factor()
         })
         .map(|&(idc, ..)| idc)
 }
@@ -559,16 +576,29 @@ mod tests {
     #[test]
     fn levels() {
         // 1080p at 60 frames a second: level 4.1; above 20 Mbit/s, level 5.
-        assert_eq!(level(1920, 1080, 60, 10_000_000), Some(123));
-        assert_eq!(level(1920, 1080, 30, 10_000_000), Some(120));
-        assert_eq!(level(1920, 1080, 60, 30_000_000), Some(153));
+        assert_eq!(level(Profile::Main, 1920, 1080, 60, 10_000_000), Some(123));
+        assert_eq!(level(Profile::Main, 1920, 1080, 30, 10_000_000), Some(120));
+        assert_eq!(level(Profile::Main, 1920, 1080, 60, 30_000_000), Some(153));
         // 3440x1440 and 3840x2160: level 5 at 30 frames a second, 5.1 at 60.
-        assert_eq!(level(3440, 1440, 30, 10_000_000), Some(150));
-        assert_eq!(level(3840, 2160, 60, 30_000_000), Some(153));
+        assert_eq!(level(Profile::Main, 3440, 1440, 30, 10_000_000), Some(150));
+        assert_eq!(level(Profile::Main, 3840, 2160, 60, 30_000_000), Some(153));
         // A picture small enough for level 1, but too wide for it and for level 2.
-        assert_eq!(level(1024, 32, 1, 0), Some(63));
-        assert_eq!(level(8192, 4320, 120, 0), Some(186));
-        assert_eq!(level(16384, 8640, 30, 0), None);
+        assert_eq!(level(Profile::Main, 1024, 32, 1, 0), Some(63));
+        assert_eq!(level(Profile::Main, 8192, 4320, 120, 0), Some(186));
+        assert_eq!(level(Profile::Main, 16384, 8640, 30, 0), None);
+        // 4:4:4 allows twice the bitrate (CpbVclFactor 2000), 4:4:4 in 10 bits 2.5 times.
+        assert_eq!(
+            level(Profile::Main444, 1920, 1080, 60, 30_000_000),
+            Some(123)
+        );
+        assert_eq!(
+            level(Profile::Main444Ten, 1920, 1080, 60, 50_000_000),
+            Some(123)
+        );
+        assert_eq!(
+            level(Profile::Main444Ten, 1920, 1080, 60, 50_000_001),
+            Some(150)
+        );
     }
 
     #[test]

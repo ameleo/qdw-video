@@ -15,6 +15,9 @@ use crate::va::{self, Buffer, Config, Context, Display, Surface, sys};
 use crate::{Packet, Settings};
 use qdw_video::{Error, Result};
 
+/// The side of a VP9 superblock, in samples.
+const SUPERBLOCK: u32 = 64;
+
 /// A tile is at most 64 superblocks of 64x64 samples wide (VP9 bitstream specification,
 /// MAX_TILE_WIDTH_B64).
 const MAX_TILE_WIDTH_B64: u32 = 64;
@@ -110,8 +113,13 @@ impl Vp9 {
                 ),
             ],
         )?;
-        // Whole blocks of 8x8 samples: the converter fills them.
-        let (coded_width, coded_height) = (width.next_multiple_of(8), height.next_multiple_of(8));
+        // Whole superblocks: va_enc_vp9.h, "The source and recon surfaces allocated should be
+        // 64x64(SB) aligned on both horizontal and vertical directions". The converter fills
+        // them; the frame header says the frame's own size.
+        let (coded_width, coded_height) = (
+            width.next_multiple_of(SUPERBLOCK),
+            height.next_multiple_of(SUPERBLOCK),
+        );
         let context = Context::new(&config, coded_width, coded_height)?;
         let surface = || Surface::new(display, rt_format, fourcc, coded_width, coded_height);
         let input = surface()?;
@@ -131,11 +139,11 @@ impl Vp9 {
         })
     }
 
-    /// The size of the input surface.
+    /// The size of the input surface: whole superblocks.
     pub fn coded_size(&self) -> (u32, u32) {
         (
-            self.width.next_multiple_of(8),
-            self.height.next_multiple_of(8),
+            self.width.next_multiple_of(SUPERBLOCK),
+            self.height.next_multiple_of(SUPERBLOCK),
         )
     }
 

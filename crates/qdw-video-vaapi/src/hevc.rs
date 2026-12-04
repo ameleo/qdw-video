@@ -39,7 +39,7 @@ fn surface_format(profile: Profile) -> (u32, u32) {
 }
 
 /// What the driver's encoder works with, from its attributes.
-fn coding(display: &Display, profile: sys::VAProfile) -> Coding {
+fn coding(display: &Display, profile: sys::VAProfile) -> Result<Coding> {
     let features = display
         .attribute(profile, ENTRYPOINT, sys::VAConfigAttribEncHEVCFeatures)
         .map(|value| sys::VAConfigAttribValEncHEVCFeatures { value });
@@ -50,7 +50,7 @@ fn coding(display: &Display, profile: sys::VAProfile) -> Coding {
         // UNTESTED: a driver that does not say (these attributes came with libva 2.12). What
         // every HEVC encoder is expected to code: 32x32 coding tree blocks, 16x16 coding
         // blocks, no optional tool.
-        return Coding {
+        return Ok(Coding {
             log2_min_cb: 4,
             log2_ctb: 5,
             log2_min_tb: 2,
@@ -62,13 +62,37 @@ fn coding(display: &Display, profile: sys::VAProfile) -> Coding {
             temporal_mvp: false,
             transform_skip: false,
             cu_qp_delta: true,
-        };
+        });
     };
     // SAFETY: both views of these unions are plain integers.
     let (features, sizes) = unsafe { (features.bits, sizes.bits) };
+    // The tools the parameter sets keep off: a driver that requires one would code a stream
+    // they do not describe (va.h: VA_FEATURE_REQUIRED, "any corresponding feature flag must
+    // be set").
+    for (tool, feature) in [
+        ("separate colour planes", features.separate_colour_planes()),
+        ("scaling lists", features.scaling_lists()),
+        ("PCM", features.pcm()),
+        ("strong intra smoothing", features.strong_intra_smoothing()),
+        ("dependent slices", features.dependent_slices()),
+        ("sign data hiding", features.sign_data_hiding()),
+        (
+            "constrained intra prediction",
+            features.constrained_intra_pred(),
+        ),
+        ("weighted prediction", features.weighted_prediction()),
+        ("transquant bypass", features.transquant_bypass()),
+        ("disabled deblocking", features.deblocking_filter_disable()),
+    ] {
+        if feature == sys::VA_FEATURE_REQUIRED {
+            return Err(Error::Unsupported(format!(
+                "HEVC: the driver requires {tool}, which the parameter sets keep off"
+            )));
+        }
+    }
     // A tool the driver supports, or requires, is on.
     let on = |feature: u32| feature != sys::VA_FEATURE_NOT_SUPPORTED;
-    Coding {
+    Ok(Coding {
         log2_min_cb: sizes.log2_min_luma_coding_block_size_minus3() + 3,
         log2_ctb: sizes.log2_max_coding_tree_block_size_minus3() + 3,
         log2_min_tb: sizes.log2_min_luma_transform_block_size_minus2() + 2,
@@ -79,14 +103,16 @@ fn coding(display: &Display, profile: sys::VAProfile) -> Coding {
         sao: on(features.sao()),
         temporal_mvp: on(features.temporal_mvp()),
         transform_skip: on(features.transform_skip()),
-        // The rate control changes the quantizer within a picture.
-        cu_qp_delta: true,
-    }
+        // The rate control changes the quantizer within a picture, where the driver can:
+        // with the flag set and no cu_qp_delta coded, a decoder parses one in every unit.
+        cu_qp_delta: on(features.cu_qp_delta()),
+    })
 }
 
 /// Whether the GPU encodes this profile.
 pub(crate) fn supported(display: &Display, full_chroma: bool, ten_bits: bool) -> bool {
-    display.has(profile(Profile::new(full_chroma, ten_bits)), ENTRYPOINT)
+    let profile = profile(Profile::new(full_chroma, ten_bits));
+    display.has(profile, ENTRYPOINT) && coding(display, profile).is_ok()
 }
 
 /// An HEVC encoder for pictures of one size.
@@ -140,7 +166,7 @@ impl Hevc {
             )
             .is_some_and(|direction| direction & sys::VA_PREDICTION_DIRECTION_BI_NOT_EMPTY != 0);
 
-        let coding = coding(display, va_profile);
+        let coding = coding(display, va_profile)?;
         let mut sequence = Sequence {
             profile: stream_profile,
             level_idc: 0,
@@ -158,10 +184,11 @@ impl Hevc {
         };
         let (coded_width, coded_height) = (sequence.coded_width(), sequence.coded_height());
         sequence.level_idc = h265::level(
+            sequence.profile,
             coded_width,
             coded_height,
             settings.framerate,
-            u64::from(settings.max_bitrate.max(settings.bitrate)),
+            u64::from(settings.ceiling()),
         )
         .ok_or_else(|| {
             Error::Unsupported(format!("{width}x{height}: beyond HEVC's highest level"))
@@ -423,9 +450,11 @@ impl Hevc {
             parameters.ref_pic_list0[0] = reference;
             fields.set_num_ref_idx_active_override_flag(1);
             fields.set_slice_temporal_mvp_enabled_flag(coding.temporal_mvp.into());
+            // The collocated picture is in list 0: what the slice header says for a B slice,
+            // and what a P slice infers (7.4.7.1: collocated_from_l0_flag inferred to be 1).
+            fields.set_collocated_from_l0_flag(1);
             if picture.both_lists {
                 parameters.ref_pic_list1[0] = reference;
-                fields.set_collocated_from_l0_flag(1);
             }
         }
         parameters
