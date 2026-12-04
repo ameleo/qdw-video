@@ -148,8 +148,8 @@ impl Av1 {
 
         let mut sequence = Sequence::new(
             settings.ten_bits,
-            width,
-            height,
+            (width, height),
+            settings.framerate,
             // What the converter makes of the desktop's sRGB: BT.709 primaries (1), the sRGB
             // transfer (13), BT.601 matrix (6), limited range.
             Colour {
@@ -159,21 +159,21 @@ impl Av1 {
                 full_range: false,
             },
             features.tile_size_bytes_minus_1,
-        );
+        )?;
         if sequence.tiles.count() > features.max_tiles {
             return Err(Error::Unsupported(format!(
                 "{width}x{height}: {} tiles",
                 sequence.tiles.count()
             )));
         }
-        sequence.level_idx = av1::level_of(
-            &sequence,
-            settings.framerate,
-            u64::from(settings.max_bitrate.max(settings.bitrate)),
-        )
-        .ok_or_else(|| {
-            Error::Unsupported(format!("{width}x{height}: beyond AV1's highest level"))
-        })?;
+        sequence.level_idx =
+            av1::level_of(&sequence, settings.framerate, u64::from(settings.ceiling()))
+                .ok_or_else(|| {
+                    Error::Unsupported(format!(
+                        "{width}x{height} at {} frames a second: in no AV1 level",
+                        settings.framerate
+                    ))
+                })?;
 
         let config = Config::new(
             display,
