@@ -96,10 +96,55 @@ pub fn reference(bgrx: &[u8], width: u32, height: u32, full_chroma: bool) -> Pla
     planes
 }
 
+/// What [`decode`] gives.
+pub enum Decoded {
+    /// No FFmpeg on this machine: nothing decoded.
+    NoFfmpeg,
+    /// This FFmpeg was built without the decoder.
+    NoDecoder,
+    /// The pictures, in the stream's own chroma format and depth.
+    Pictures(Vec<Planes>),
+}
+
+/// A program run on `input`: its exit status, standard output and standard error; `Ok(None)`
+/// when the program is not installed. With `whole`, the program must read all of `input`:
+/// otherwise (`ffprobe`, which stops once it knows) it may close it early.
+fn run(
+    program: &str,
+    args: &[&str],
+    input: &[u8],
+    whole: bool,
+) -> Result<Option<std::process::Output>, String> {
+    let mut child = match Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("{program}: {error}")),
+    };
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let input = input.to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("{program}: {e}"))?;
+    // A program that stops reading early closes the pipe: what it says tells why.
+    let written = writer.join().expect("the writer does not panic");
+    if whole && output.status.success() {
+        written.map_err(|e| format!("feeding {program}: {e}"))?;
+    }
+    Ok(Some(output))
+}
+
 /// The stream decoded by FFmpeg's `decoder` from its `format` (an FFmpeg demuxer), as YUV
-/// pictures of `width`x`height` in their own chroma format and depth; `Ok(None)` without
-/// FFmpeg, an error when the decoder complains or gives pictures of another size. No
-/// conversion to RGB: FFmpeg's, for odd sizes, moves the chroma by a sample.
+/// pictures of `width`x`height`. The stream must be in the chroma format and depth asked
+/// for, as `ffprobe` reads them from its headers: FFmpeg would otherwise convert to them
+/// silently. An error when it is not, or when the decoder complains or gives pictures of
+/// another size. No conversion to RGB: FFmpeg's, for odd sizes, moves the chroma by a sample.
 pub fn decode(
     stream: &[u8],
     format: &str,
@@ -107,36 +152,60 @@ pub fn decode(
     (width, height): (u32, u32),
     full_chroma: bool,
     ten_bits: bool,
-) -> Result<Option<Vec<Planes>>, String> {
+) -> Result<Decoded, String> {
     let pix_fmt = match (full_chroma, ten_bits) {
         (false, false) => "yuv420p",
         (false, true) => "yuv420p10le",
         (true, false) => "yuv444p",
         (true, true) => "yuv444p10le",
     };
-    let Ok(mut ffmpeg) = Command::new("ffmpeg")
-        .args(["-v", "error", "-f", format, "-c:v", decoder, "-i", "-"])
-        .args(["-f", "rawvideo", "-pix_fmt", pix_fmt, "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    else {
-        return Ok(None);
+    let probe = [
+        "-v",
+        "error",
+        "-f",
+        format,
+        "-i",
+        "pipe:0",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=pix_fmt",
+        "-of",
+        "default=nw=1:nk=1",
+    ];
+    let Some(probed) = run("ffprobe", &probe, stream, false)? else {
+        return Ok(Decoded::NoFfmpeg);
     };
-    let mut stdin = ffmpeg.stdin.take().unwrap();
-    let stream = stream.to_vec();
-    let writer = std::thread::spawn(move || stdin.write_all(&stream));
-    let output = ffmpeg
-        .wait_with_output()
-        .map_err(|e| format!("ffmpeg: {e}"))?;
-    // A decoder that stops reading early closes the pipe: what it says tells why.
-    let written = writer.join().expect("the writer does not panic");
+    let found = String::from_utf8_lossy(&probed.stdout).trim().to_owned();
+    if !probed.status.success() || found != pix_fmt {
+        return Err(format!(
+            "the stream is {}, not {pix_fmt}{}",
+            if found.is_empty() {
+                "unreadable"
+            } else {
+                &found
+            },
+            String::from_utf8_lossy(&probed.stderr)
+                .lines()
+                .next()
+                .map(|line| format!(" ({line})"))
+                .unwrap_or_default()
+        ));
+    }
+    let args = [
+        "-v", "error", "-f", format, "-c:v", decoder, "-i", "-", "-f", "rawvideo", "-pix_fmt",
+        pix_fmt, "-",
+    ];
+    let Some(output) = run("ffmpeg", &args, stream, true)? else {
+        return Ok(Decoded::NoFfmpeg);
+    };
     let errors = String::from_utf8_lossy(&output.stderr);
+    if errors.contains(&format!("Unknown decoder '{decoder}'")) {
+        return Ok(Decoded::NoDecoder);
+    }
     if !output.status.success() || !errors.trim().is_empty() {
         return Err(format!("{decoder} complains: {}", errors.trim()));
     }
-    written.map_err(|e| format!("feeding {decoder}: {e}"))?;
     let (width, height) = (width as usize, height as usize);
     let step = if full_chroma { 1 } else { 2 };
     let (chroma_width, chroma_height) = (width.div_ceil(step), height.div_ceil(step));
@@ -155,7 +224,7 @@ pub fn decode(
             f64::from(data[i])
         }
     };
-    Ok(Some(
+    Ok(Decoded::Pictures(
         output
             .stdout
             .chunks(size)
@@ -212,20 +281,26 @@ pub fn psnr(reference: &Planes, decoded: &Planes) -> (f64, f64) {
 }
 
 /// The worst luma and chroma PSNR, in dB, of decoded pictures against their sources, each
-/// in the top left corner of its picture.
+/// in the top left corner of its picture; none unless there are as many pictures as sources,
+/// and at least one.
 pub fn worst_psnr(
     sources: &[Vec<u8>],
     pictures: &[Planes],
     (width, height): (u32, u32),
     full_chroma: bool,
-) -> (f64, f64) {
-    sources
-        .iter()
-        .zip(pictures)
-        .map(|(source, picture)| psnr(&reference(source, width, height, full_chroma), picture))
-        .fold((f64::MAX, f64::MAX), |(y, c), (luma, chroma)| {
-            (y.min(luma), c.min(chroma))
-        })
+) -> Option<(f64, f64)> {
+    if sources.is_empty() || sources.len() != pictures.len() {
+        return None;
+    }
+    Some(
+        sources
+            .iter()
+            .zip(pictures)
+            .map(|(source, picture)| psnr(&reference(source, width, height, full_chroma), picture))
+            .fold((f64::MAX, f64::MAX), |(y, c), (luma, chroma)| {
+                (y.min(luma), c.min(chroma))
+            }),
+    )
 }
 
 /// The frames in an IVF file, the container FFmpeg reads VP9 from: a 32-byte header, then
@@ -271,5 +346,94 @@ pub fn decoders(codec: Codec) -> &'static [&'static str] {
         Codec::Av1 => &["libdav1d", "libaom-av1"],
         Codec::Hevc => &["hevc"],
         Codec::Vp9 => &["libvpx-vp9", "vp9"],
+    }
+}
+
+/// Whether an encoded frame is a keyframe, read from its bytes, as the encoders here write
+/// their streams: for HEVC, an access unit of an IRAP picture (NAL unit types 16 to 23,
+/// H.265 table 7-1); for AV1, a temporal unit whose frame header has `frame_type` KEY_FRAME
+/// (5.9.2, without a reduced still picture header); for VP9, a frame whose uncompressed
+/// header has `frame_type` KEY_FRAME (6.2, profiles 0 to 2). An error when the bytes are not
+/// such a frame.
+pub fn keyframe(codec: Codec, data: &[u8]) -> Result<bool, String> {
+    match codec {
+        Codec::Hevc => {
+            let types: Vec<u8> = data
+                .windows(4)
+                .filter(|window| window[..3] == [0, 0, 1])
+                .map(|window| (window[3] >> 1) & 0x3f)
+                .filter(|&kind| kind < 32)
+                .collect();
+            if types.is_empty() {
+                return Err("an HEVC access unit without a picture".into());
+            }
+            Ok(types.iter().all(|kind| (16..=23).contains(kind)))
+        }
+        Codec::Av1 => {
+            let mut unit = data;
+            while let Some(&header) = unit.first() {
+                if header & 0x80 != 0 || header & 0x02 == 0 {
+                    return Err("an AV1 OBU with its forbidden bit, or without its size".into());
+                }
+                let kind = (header >> 3) & 0x0f;
+                let mut at = 1 + usize::from(header & 0x04 != 0);
+                let (mut size, mut shift) = (0usize, 0);
+                loop {
+                    let byte = *unit.get(at).ok_or("an AV1 OBU cut short")?;
+                    at += 1;
+                    size |= usize::from(byte & 0x7f) << shift;
+                    shift += 7;
+                    if byte & 0x80 == 0 || shift >= 56 {
+                        break;
+                    }
+                }
+                let payload = unit.get(at..at + size).ok_or("an AV1 OBU cut short")?;
+                // OBU_FRAME_HEADER or OBU_FRAME: show_existing_frame, then frame_type.
+                if kind == 3 || kind == 6 {
+                    let first = *payload.first().ok_or("an empty AV1 frame header")?;
+                    return Ok(first & 0x80 == 0 && (first >> 5) & 0x03 == 0);
+                }
+                unit = &unit[at + size..];
+            }
+            Err("an AV1 temporal unit without a frame header".into())
+        }
+        Codec::Vp9 => {
+            let first = *data.first().ok_or("an empty VP9 frame")?;
+            if first >> 6 != 0b10 {
+                return Err("a VP9 frame without its frame_marker".into());
+            }
+            // frame_marker, profile_low_bit, profile_high_bit, show_existing_frame, frame_type.
+            Ok(first & 0b0000_1000 == 0 && first & 0b0000_0100 == 0)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyframes_are_read_from_the_bytes() {
+        // HEVC: an IDR_W_RADL slice (19) after the parameter sets, then a TRAIL_R (1).
+        let idr = [0, 0, 1, 32 << 1, 1, 0, 0, 1, 19 << 1, 1];
+        assert_eq!(keyframe(Codec::Hevc, &idr), Ok(true));
+        assert_eq!(keyframe(Codec::Hevc, &[0, 0, 1, 1 << 1, 1]), Ok(false));
+        assert!(keyframe(Codec::Hevc, &[0, 0, 1, 32 << 1, 1]).is_err());
+        // AV1: a temporal delimiter, then a frame header of a key frame (frame_type 0), then
+        // of an inter frame (1).
+        let key = [0x12, 0x00, 0x1a, 0x01, 0b0001_0000];
+        assert_eq!(keyframe(Codec::Av1, &key), Ok(true));
+        let inter = [0x12, 0x00, 0x1a, 0x01, 0b0011_0000];
+        assert_eq!(keyframe(Codec::Av1, &inter), Ok(false));
+        assert!(keyframe(Codec::Av1, &[0x1a, 0x05, 0]).is_err());
+        // VP9: frame_marker, profile 1, show_existing_frame 0, frame_type 0 then 1.
+        assert_eq!(keyframe(Codec::Vp9, &[0b1010_0010]), Ok(true));
+        assert_eq!(keyframe(Codec::Vp9, &[0b1010_0110]), Ok(false));
+        assert!(keyframe(Codec::Vp9, &[0]).is_err());
+    }
+
+    #[test]
+    fn no_psnr_without_pictures() {
+        assert!(worst_psnr(&[], &[], (16, 16), false).is_none());
     }
 }

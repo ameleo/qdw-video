@@ -9,7 +9,7 @@ mod common;
 
 use common::{check_quality, decoded, picture};
 use qdw_video::{Codec, Frame, PixelFormat, Settings, VideoEncoder};
-use qdw_video_conformance::ivf;
+use qdw_video_conformance::{Decoded, ivf};
 use qdw_video_software::CpuEncoder;
 
 /// `frame_type` and `show_frame` of a VP9 frame's uncompressed header (VP9 bitstream
@@ -146,6 +146,39 @@ fn on_the_cpu() {
         let encoder = CpuEncoder::new(settings).unwrap();
         // At 2 Mbit/s, real time: the CPU's encoder is less sharp than the GPU's here.
         check(Box::new(encoder), full_chroma, width, height, 38.0);
+    }
+}
+
+/// A stream not in the chroma format or depth asked for is refused, not converted to it by
+/// FFmpeg: a 4:2:0 stream checked as 4:4:4, or as 10 bits.
+#[test]
+fn another_chroma_or_depth_is_refused() {
+    let (width, height) = (320, 240);
+    let mut encoder = CpuEncoder::new(Settings::new(Codec::Vp9, 2_000_000)).unwrap();
+    let pixels = picture(width, height, 0);
+    let frame = Frame {
+        pixels: &pixels,
+        format: PixelFormat::Bgrx,
+        width,
+        height,
+        stride: width as usize * 4,
+        bottom_up: false,
+    };
+    let packet = encoder.encode(&frame, true).unwrap().data;
+    let file = ivf(&[packet], width, height);
+    let decode = |full_chroma, ten_bits| {
+        qdw_video_conformance::decode(&file, "ivf", "vp9", (width, height), full_chroma, ten_bits)
+    };
+    if matches!(decode(false, false), Ok(Decoded::NoFfmpeg)) {
+        eprintln!("no ffmpeg: nothing decoded");
+        return;
+    }
+    assert!(matches!(decode(false, false), Ok(Decoded::Pictures(_))));
+    for (full_chroma, ten_bits) in [(true, false), (false, true)] {
+        match decode(full_chroma, ten_bits) {
+            Err(why) => assert!(why.contains("the stream is yuv420p"), "{why}"),
+            Ok(_) => panic!("a 4:2:0 8-bit stream taken as {full_chroma} {ten_bits}"),
+        }
     }
 }
 
