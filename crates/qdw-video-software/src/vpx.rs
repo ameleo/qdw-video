@@ -160,7 +160,23 @@ impl Vpx {
         if encoder.image.is_null() {
             return Err(Error::Unsupported("an image for libvpx".into()));
         }
+        // libvpx leaves its planes uninitialized; `encode` makes slices of them, which must
+        // hold initialized bytes, padding included: zeroed once, here.
+        for plane in 0..3 {
+            let (start, len) = encoder.plane(plane);
+            // SAFETY: `len` bytes of the plane libvpx allocated (see `plane`).
+            unsafe { std::ptr::write_bytes(start, 0, len) };
+        }
         Ok(encoder)
+    }
+
+    /// The start of a plane of the image, and its bytes: its stride by its rows.
+    fn plane(&self, plane: usize) -> (*mut u8, usize) {
+        // SAFETY: the image allocated in `new`, of the encoder's size and format.
+        let image = unsafe { &*self.image };
+        let step = if self.full_chroma || plane == 0 { 1 } else { 2 };
+        let rows = self.height.div_ceil(step) as usize;
+        (image.planes[plane], image.stride[plane] as usize * rows)
     }
 
     /// Whether this encoder takes frames of this size.
@@ -182,31 +198,17 @@ impl Vpx {
         if (frame.width, frame.height) != (self.width, self.height) {
             return Err(Error::Frame("not the encoder's size".into()));
         }
-        // SAFETY: the image allocated in `new`, of the encoder's size and format.
-        let image = unsafe { &*self.image };
-        let step = if self.full_chroma { 1 } else { 2 };
-        let chroma_rows = self.height.div_ceil(step) as usize;
-        let stride = |plane: usize| image.stride[plane] as usize;
-        // SAFETY: the planes of the image libvpx allocated, each of its stride by its rows.
-        let planes = unsafe {
-            [
-                Plane {
-                    data: std::slice::from_raw_parts_mut(
-                        image.planes[0],
-                        stride(0) * self.height as usize,
-                    ),
-                    stride: stride(0),
-                },
-                Plane {
-                    data: std::slice::from_raw_parts_mut(image.planes[1], stride(1) * chroma_rows),
-                    stride: stride(1),
-                },
-                Plane {
-                    data: std::slice::from_raw_parts_mut(image.planes[2], stride(2) * chroma_rows),
-                    stride: stride(2),
-                },
-            ]
+        let plane = |index| {
+            let (start, len) = self.plane(index);
+            Plane {
+                // SAFETY: a plane of the image libvpx allocated, zeroed in `new` so that every
+                // byte is initialized; nothing else refers to it until `encode` returns.
+                data: unsafe { std::slice::from_raw_parts_mut(start, len) },
+                // SAFETY: the image allocated in `new`.
+                stride: unsafe { (*self.image).stride[index] } as usize,
+            }
         };
+        let planes = [plane(0), plane(1), plane(2)];
         yuv::convert(frame, self.full_chroma, planes);
 
         // Its time, after the last frame's.

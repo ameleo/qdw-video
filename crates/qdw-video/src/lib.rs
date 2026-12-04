@@ -55,6 +55,49 @@ pub struct Frame<'a> {
     pub bottom_up: bool,
 }
 
+/// The longest side of a frame, in pixels: past every codec's levels, and small enough that
+/// no size computed from it overflows.
+pub const MAX_SIDE: u32 = 16384;
+
+/// The most frames encoded in a second that [`Settings::framerate`] may say.
+pub const MAX_FRAMERATE: u32 = 240;
+
+impl Frame<'_> {
+    /// Whether the frame can be encoded: a size from 1 to [`MAX_SIDE`], rows at least as long
+    /// as their pixels, and `pixels` long enough for every row. Every encoder checks it before
+    /// it looks at the frame.
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=MAX_SIDE).contains(&self.width) || !(1..=MAX_SIDE).contains(&self.height) {
+            return Err(Error::Frame(format!(
+                "{}x{} pixels: each side from 1 to {MAX_SIDE}",
+                self.width, self.height
+            )));
+        }
+        // No overflow: at most MAX_SIDE * 4 bytes a row.
+        let row = self.width as usize * 4;
+        if self.stride < row {
+            return Err(Error::Frame(format!(
+                "rows of {} bytes for {} pixels",
+                self.stride, self.width
+            )));
+        }
+        let needed = self
+            .stride
+            .checked_mul(self.height as usize - 1)
+            .and_then(|rows| rows.checked_add(row));
+        match needed {
+            Some(needed) if self.pixels.len() >= needed => Ok(()),
+            _ => Err(Error::Frame(format!(
+                "{} bytes of pixels for {}x{} in rows of {} bytes",
+                self.pixels.len(),
+                self.width,
+                self.height,
+                self.stride
+            ))),
+        }
+    }
+}
+
 /// What to encode to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
@@ -66,10 +109,11 @@ pub struct Settings {
     /// The bitrate to start at, in bit/s: see [`VideoEncoder::set_bitrate`].
     pub bitrate: u32,
     /// The highest bitrate the stream will be set to, in bit/s, when higher than `bitrate`:
-    /// the stream says, from its start, what a decoder must be able to take.
+    /// the stream says, from its start, what a decoder must be able to take (see
+    /// [`Settings::ceiling`]).
     pub max_bitrate: u32,
-    /// The most frames encoded in a second: what the stream says a decoder must be able to
-    /// take, and what the rate control spreads the bitrate over.
+    /// The most frames encoded in a second, up to [`MAX_FRAMERATE`]: what the stream says a
+    /// decoder must be able to take, and what the rate control spreads the bitrate over.
     pub framerate: u32,
     /// Variable bitrate (VBR) instead of constant (CBR): the bitrate is the maximum, and the
     /// driver adds no filler data. Intel's CBR pads every frame up to bitrate / frame rate,
@@ -78,6 +122,28 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// Whether an encoder can be opened with these settings: a bitrate, and a frame rate from
+    /// 1 to [`MAX_FRAMERATE`]. Every encoder checks it when it opens.
+    pub fn validate(&self) -> Result<()> {
+        if self.bitrate == 0 {
+            return Err(Error::Unsupported("no bitrate".into()));
+        }
+        if !(1..=MAX_FRAMERATE).contains(&self.framerate) {
+            return Err(Error::Unsupported(format!(
+                "{} frames a second: from 1 to {MAX_FRAMERATE}",
+                self.framerate
+            )));
+        }
+        Ok(())
+    }
+
+    /// The highest bitrate the stream may be set to: `max_bitrate`, or `bitrate` when higher.
+    /// What the stream says a decoder must take, so [`VideoEncoder::set_bitrate`] stays
+    /// within it.
+    pub fn ceiling(&self) -> u32 {
+        self.max_bitrate.max(self.bitrate)
+    }
+
     /// 4:2:0, 8 bits, up to 60 frames a second.
     pub fn new(codec: Codec, bitrate: u32) -> Self {
         Self {
@@ -110,12 +176,65 @@ pub trait VideoEncoder {
     /// the first frame, the first of another size or format, the one after a failure.
     fn encode(&mut self, frame: &Frame<'_>, keyframe: bool) -> Result<Packet>;
 
-    /// Change the bitrate, in bit/s, from the next frame on, without a keyframe. It should
-    /// stay within the `max_bitrate` of the settings.
+    /// Change the bitrate, in bit/s, from the next frame on, without a keyframe. It is kept
+    /// within [`Settings::ceiling`], what the stream says a decoder must take.
     fn set_bitrate(&mut self, bitrate: u32) -> Result<()>;
 
     /// The caller dropped a frame instead of encoding it: for the encoders whose rate control
     /// spreads the bitrate over a count of frames, it still counts. Nothing for those that
     /// follow the frames' times.
     fn skip_frame(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(pixels: &[u8], width: u32, height: u32, stride: usize) -> Frame<'_> {
+        Frame {
+            pixels,
+            format: PixelFormat::Bgrx,
+            width,
+            height,
+            stride,
+            bottom_up: false,
+        }
+    }
+
+    #[test]
+    fn frames_are_validated() {
+        let pixels = vec![0; 16 * 4 * 8];
+        assert!(frame(&pixels, 16, 8, 64).validate().is_ok());
+        // The last row may stop after its pixels.
+        assert!(frame(&pixels[..64 * 7 + 4], 1, 8, 64).validate().is_ok());
+        assert!(frame(&pixels, 0, 8, 64).validate().is_err());
+        assert!(frame(&pixels, 16, 0, 64).validate().is_err());
+        assert!(frame(&pixels, MAX_SIDE + 1, 1, 64).validate().is_err());
+        assert!(frame(&pixels, 16, 8, 60).validate().is_err());
+        assert!(frame(&pixels, 16, 9, 64).validate().is_err());
+        // A stride that would overflow the size is refused, not wrapped.
+        assert!(
+            frame(&pixels, 16, 3, usize::MAX / 2 + 1)
+                .validate()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn settings_are_validated() {
+        assert!(Settings::new(Codec::Av1, 1).validate().is_ok());
+        assert!(Settings::new(Codec::Av1, 0).validate().is_err());
+        let rate = |framerate| Settings {
+            framerate,
+            ..Settings::new(Codec::Hevc, 1_000_000)
+        };
+        assert!(rate(0).validate().is_err());
+        assert!(rate(MAX_FRAMERATE).validate().is_ok());
+        assert!(rate(MAX_FRAMERATE + 1).validate().is_err());
+        let ceiling = Settings {
+            max_bitrate: 500,
+            ..Settings::new(Codec::Vp9, 1000)
+        };
+        assert_eq!(ceiling.ceiling(), 1000);
+    }
 }

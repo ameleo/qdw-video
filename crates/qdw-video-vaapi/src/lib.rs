@@ -52,7 +52,8 @@ pub struct DmaBuf<'a> {
     pub size: u32,
     /// The DRM format: `XB24`, `AB24`, `XR24` or `AR24` (`DRM_FORMAT_XBGR8888`...).
     pub fourcc: u32,
-    /// The DRM format modifier: 0 for linear.
+    /// The DRM format modifier: 0 for linear, or a tiling without compression metadata
+    /// (see [`Encoder::import`]).
     pub modifier: u64,
     /// Where the first row is, and the bytes of a row.
     pub offset: u32,
@@ -64,12 +65,34 @@ pub struct DmaBuf<'a> {
 }
 
 /// A DMA-BUF imported by an encoder, to encode as often as its contents change.
+///
+/// It may be dropped while its encoder lives, as a guest's old framebuffers are: va.h asks for
+/// a surface to outlive the contexts that used it, but the video processing context that reads
+/// it has no render target of its own, as in FFmpeg and GStreamer, and no driver is known to
+/// mind.
 pub struct Imported {
     surface: va::Surface,
     format: PixelFormat,
     width: u32,
     height: u32,
     bottom_up: bool,
+}
+
+/// Whether the GPU can read a DMA-BUF of this modifier as one plane: linear, or tiled without
+/// compression (drm_fourcc.h). A compressed one (Intel CCS, AMD DCC) keeps its metadata in a
+/// plane of its own, which a single plane would leave out: the picture would be read as
+/// garbage.
+fn single_plane(modifier: u64) -> bool {
+    const LINEAR: u64 = 0;
+    const INTEL: u64 = 0x01 << 56;
+    const AMD: u64 = 0x02 << 56;
+    // I915_FORMAT_MOD_X_TILED, Y_TILED, Yf_TILED, 4_TILED.
+    const INTEL_TILED: [u64; 4] = [INTEL | 1, INTEL | 2, INTEL | 3, INTEL | 9];
+    // AMD_FMT_MOD_DCC_SHIFT: the DCC bit.
+    const AMD_DCC: u64 = 1 << 13;
+    modifier == LINEAR
+        || INTEL_TILED.contains(&modifier)
+        || (modifier >> 56 == AMD >> 56 && modifier & AMD_DCC == 0)
 }
 
 /// The pixel format and libva's format of a DRM format (drm_fourcc.h names the bytes of a
@@ -197,6 +220,8 @@ fn encodes(display: &Display, codec: Codec, full_chroma: bool, ten_bits: bool) -
 pub struct Encoder {
     display: Arc<Display>,
     settings: Settings,
+    /// The highest bitrate it may be set to: [`Settings::ceiling`] of the settings it opened with.
+    ceiling: u32,
     session: Option<Session>,
 }
 
@@ -204,9 +229,7 @@ impl Encoder {
     /// An encoder on the GPU of the DRM render node `device` (`/dev/dri/renderD128`), or on
     /// the first GPU of the host that encodes `settings`.
     pub fn open(device: Option<&Path>, settings: Settings) -> Result<Self> {
-        if settings.bitrate == 0 || settings.framerate == 0 {
-            return Err(Error::Unsupported("no bitrate or no frame rate".into()));
-        }
+        settings.validate()?;
         let encodes = |display: &Display| {
             encodes(
                 display,
@@ -234,6 +257,7 @@ impl Encoder {
         };
         Ok(Self {
             display,
+            ceiling: settings.ceiling(),
             settings,
             session: None,
         })
@@ -254,6 +278,12 @@ impl Encoder {
         })?;
         if buffer.width == 0 || buffer.height == 0 {
             return Err(Error::Frame("no pixels".into()));
+        }
+        if !single_plane(buffer.modifier) {
+            return Err(Error::Unsupported(format!(
+                "DMA-BUF modifier {:#x}: compressed, or unknown",
+                buffer.modifier
+            )));
         }
         // The GPU would read past the buffer otherwise: rows as long as their pixels, every
         // row within the buffer.
@@ -321,13 +351,15 @@ impl Encoder {
 
 impl VideoEncoder for Encoder {
     fn encode(&mut self, frame: &Frame<'_>, keyframe: bool) -> Result<Packet> {
+        // Before the session: a bad frame of another size keeps the current one.
+        frame.validate()?;
         let session = self.session(frame.format, frame.width, frame.height)?;
         session.converter.convert(frame, session.codec.input())?;
         session.codec.encode(keyframe)
     }
 
     fn set_bitrate(&mut self, bitrate: u32) -> Result<()> {
-        self.settings.bitrate = bitrate.max(1);
+        self.settings.bitrate = bitrate.clamp(1, self.ceiling);
         if let Some(session) = &mut self.session {
             session.codec.set_bitrate(self.settings.bitrate);
         }
@@ -339,5 +371,21 @@ impl VideoEncoder for Encoder {
         if let Some(session) = &mut self.session {
             session.codec.skip();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn modifiers_read_as_one_plane() {
+        assert!(super::single_plane(0));
+        // I915_FORMAT_MOD_4_TILED, and its DG2 RC CCS (compressed).
+        assert!(super::single_plane(0x0100_0000_0000_0009));
+        assert!(!super::single_plane(0x0100_0000_0000_000a));
+        // An AMD modifier without DCC, then with it.
+        assert!(super::single_plane(0x0200_0000_0000_0001));
+        assert!(!super::single_plane(0x0200_0000_0000_2001));
+        // DRM_FORMAT_MOD_INVALID.
+        assert!(!super::single_plane(0x00ff_ffff_ffff_ffff));
     }
 }
