@@ -59,6 +59,15 @@ fn check(call: &'static str, status: sys::vpx_codec_err_t) -> Result<()> {
     })
 }
 
+/// The version of the libvpx linked with: `1.14.1`.
+pub(crate) fn version() -> String {
+    // SAFETY: vpx_codec_version_str returns a static string.
+    unsafe { CStr::from_ptr(sys::vpx_codec_version_str()) }
+        .to_string_lossy()
+        .trim_start_matches('v')
+        .to_owned()
+}
+
 /// A VP9 encoder on the CPU, for frames of one size.
 pub(crate) struct Vpx {
     context: sys::vpx_codec_ctx_t,
