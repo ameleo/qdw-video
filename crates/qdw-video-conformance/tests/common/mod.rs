@@ -6,6 +6,7 @@
 #![allow(dead_code)]
 
 use qdw_video::{Error, Settings};
+use qdw_video_conformance::Decoded;
 pub use qdw_video_conformance::{Planes, picture, psnr, reference};
 use qdw_video_vaapi::Encoder;
 
@@ -22,7 +23,8 @@ pub fn encoder(settings: Settings) -> Option<Encoder> {
 }
 
 /// The stream decoded by FFmpeg's `decoder` (see [`qdw_video_conformance::decode`]), or `None`
-/// without FFmpeg; the test fails when the decoder complains.
+/// without FFmpeg; the test fails when the stream is not in the chroma and depth asked for,
+/// when the decoder complains, or when this FFmpeg lacks it.
 pub fn decoded(
     stream: &[u8],
     format: &str,
@@ -31,8 +33,12 @@ pub fn decoded(
     full_chroma: bool,
     ten_bits: bool,
 ) -> Option<Vec<Planes>> {
-    qdw_video_conformance::decode(stream, format, decoder, size, full_chroma, ten_bits)
-        .unwrap_or_else(|error| panic!("{error}"))
+    match qdw_video_conformance::decode(stream, format, decoder, size, full_chroma, ten_bits) {
+        Ok(Decoded::NoFfmpeg) => None,
+        Ok(Decoded::NoDecoder) => panic!("this FFmpeg has no {decoder}"),
+        Ok(Decoded::Pictures(pictures)) => Some(pictures),
+        Err(error) => panic!("{error}"),
+    }
 }
 
 /// Every decoded picture holds its source in its top left corner, to at least `lowest` dB

@@ -58,7 +58,7 @@ who checked it, so that "supported" always says how far.
 |---|---|
 | implemented | The code exists and builds in CI; it has not been run on this hardware. |
 | smoke-tested | [`qdw-video-report`](#reporting-your-hardware) encodes on this hardware, but not every check passes. |
-| conformance | `qdw-video-report` passes every check: a keyframe on request and only then, a bitrate change followed (noise at 8 then 2 Mbit/s), the stream decoded by a reference decoder (dav1d, libaom, FFmpeg's HEVC, libvpx) at 35 dB or more in luma and chroma. |
+| conformance | `qdw-video-report` passes every check: a keyframe on request and only then, read from the stream; a bitrate change followed (noise at 8 then 2 Mbit/s); the stream in the chroma and depth asked for, decoded by every reference decoder FFmpeg has (dav1d and libaom for AV1, FFmpeg's for HEVC, libvpx and FFmpeg's for VP9) at 35 dB or more in luma and chroma; a 1080p frame encoded. |
 | stable | Conformance, and in daily use by the maintainers through a release. |
 
 ### Checked
@@ -66,7 +66,7 @@ who checked it, so that "supported" always says how far.
 | Hardware | Driver, system | AV1 | HEVC | VP9 | Checked by |
 |---|---|---|---|---|---|
 | Intel Arc A380 (PCI 8086:56a5) | iHD 25.2.6, VA-API 1.22, Rocky Linux 10.3 | conformance: 4:2:0, 8 and 10 bits | conformance: 4:2:0 and 4:4:4, 8 and 10 bits | conformance: 4:2:0 and 4:4:4, 8 bits | maintainers, 2026-12-04 |
-| AMD GPUs | Mesa radeonsi, VA-API | implemented | implemented | implemented | no report yet |
+| AMD GPUs | Mesa radeonsi, VA-API | implemented | implemented | — (no VP9 encoder in radeonsi) | no report yet |
 | CPU, x86-64 (Intel Core i5-13400F) | libvpx 1.14.1, Rocky Linux 10.3 | — | — | conformance: 4:2:0 and 4:4:4, 8 bits | maintainers, 2026-12-04 |
 
 No combination is `stable` yet. NVIDIA GPUs need the NVENC backend, which does not exist yet
