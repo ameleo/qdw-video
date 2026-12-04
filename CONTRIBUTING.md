@@ -1,0 +1,53 @@
+# Contributing
+
+Thank you for your interest. The project is at an early stage: please open an issue to discuss
+any large change before starting on it.
+
+This project follows the [Contributor Covenant](CODE_OF_CONDUCT.md); report unacceptable behavior to
+opensource@ameleo.fr.
+
+## Developer Certificate of Origin
+
+Every commit must be signed off, certifying that you wrote it or have the right to submit it
+under the project's license ([Developer Certificate of Origin](https://developercertificate.org/)):
+
+    git commit -s
+
+This adds a `Signed-off-by: Your Name <you@example.com>` line with your real name. A check on
+every pull request rejects commits without it. No contributor license agreement is required.
+
+## License of contributions
+
+Contributions are accepted under the Mozilla Public License 2.0, the project's license. New source
+files start with the SPDX identifier:
+
+```rust
+// SPDX-License-Identifier: MPL-2.0
+```
+
+## Commits and pull requests
+
+- Write code comments, commit messages and pull request descriptions in English.
+- One topic per pull request; describe why the change is needed, what it does, and how it was
+  tested.
+- Keep `cargo fmt`, `cargo clippy` and `cargo test` clean; continuous integration runs them.
+
+## AI-assisted contributions
+
+AI coding assistants may be used, as in the Linux kernel and LLVM, on these conditions:
+
+- A human reviews, understands and tests everything submitted, and answers for it in review.
+- Substantial AI assistance is disclosed with an `Assisted-by:` trailer naming the assistant and
+  model, and any tools it ran:
+
+      Assisted-by: Claude:claude-opus-5-5
+      Signed-off-by: Your Name <you@example.com>
+
+- Only the human contributor signs off: an assistant cannot certify the Developer Certificate of
+  Origin, and is not credited as a co-author.
+
+Routine tools (editor completion of a few words, formatters, compilers) need no mention.
+
+## Reporting security issues
+
+Do not open a public issue for a vulnerability: see [SECURITY.md](SECURITY.md).
