@@ -155,11 +155,11 @@ dependencies = [
 
 [[package]]
 name = "qdw-video"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "qdw-video-conformance"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "qdw-video",
  "qdw-video-software",
@@ -169,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-video-software"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bindgen",
  "pkg-config",
@@ -178,7 +178,7 @@ dependencies = [
 
 [[package]]
 name = "qdw-video-vaapi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bindgen",
  "pkg-config",
