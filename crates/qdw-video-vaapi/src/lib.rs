@@ -23,10 +23,13 @@
 //!
 //! AV1 in 4:2:0, HEVC in 4:2:0 and 4:4:4, both in 8 and 10 bits; VP9 in 4:2:0 and 4:4:4,
 //! 8 bits. A frame in a DMA-BUF is read by the GPU where it is ([`Encoder::import`]).
+//!
+//! H.264 is decoded too ([`H264Decoder`]): what a camera sends, back to pictures in memory.
 
 mod av1_encoder;
 mod common;
 mod convert;
+mod h264_decoder;
 mod hevc;
 mod va;
 mod vp9_encoder;
@@ -36,6 +39,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use qdw_video::{Codec, Error, Frame, Packet, PixelFormat, Result, Settings, VideoEncoder};
+
+pub use h264_decoder::{DecodedFrame, H264Decoder};
 
 use av1_encoder::Av1;
 use convert::Converter;

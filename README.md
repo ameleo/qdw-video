@@ -4,15 +4,16 @@ Built for [qemu-dbus-webrtc](https://github.com/ameleo/qemu-dbus-webrtc), the We
 QEMU virtual machines, and usable on its own.
 
 Low-latency video encoding of a desktop, straight on the GPU's own API, or with libvpx on the
-CPU, with no media framework in between.
+CPU, with no media framework in between; and H.264 decoding on the GPU, for what a camera
+sends.
 
 The work is split across crates, one per backend, so that each pulls in only its own system
 libraries:
 
 | Crate | What it holds | System libraries |
 |---|---|---|
-| `qdw-video` | The frames, settings, packets and errors, the `VideoEncoder` trait, and the AV1 and HEVC headers | none |
-| `qdw-video-vaapi` | The encoders of Intel and AMD GPUs, on VA-API | libva |
+| `qdw-video` | The frames, settings, packets and errors, the `VideoEncoder` trait, the AV1 and HEVC headers, and the H.264 parsing and reference pictures | none |
+| `qdw-video-vaapi` | The encoders of Intel and AMD GPUs, and their H.264 decoder, on VA-API | libva |
 | `qdw-video-software` | VP9 on the CPU (`CpuEncoder`) | libvpx |
 | `qdw-video-conformance` | The streams decoded by reference decoders and compared with what went in; the benchmark | (not published) |
 
@@ -47,6 +48,34 @@ CPU, the conversion is the same, on several threads.
 
 Measured at 3440x1440: HEVC 4:4:4 from memory, about 10 ms a frame on the A380, 2 of them the
 copy; VP9 4:4:4 about 20 ms on the A380, 40 to 50 on the CPU (five or six cores).
+
+## Decoding H.264
+
+`H264Decoder` decodes an H.264 byte stream on the GPU, one access unit at a time, and gives
+each picture back in memory, as NV12, cropped: a WebRTC client's camera, made a camera of the
+guest. The stream is read and the reference pictures derived here, from Rec. ITU-T H.264
+(V16, 06/2026); the GPU decodes the macroblocks. A picture comes out as soon as the stream
+lets it (at once when its VUI says nothing is reordered). After a lost picture, the pictures
+that need it are refused until the next IDR picture: the caller asks for a keyframe.
+
+```rust
+use qdw_video_vaapi::H264Decoder;
+
+let mut decoder = H264Decoder::open(None)?;
+for frame in decoder.decode(&access_unit)? {
+    // frame.data: NV12, frame.width x frame.height
+}
+```
+
+Progressive pictures in 8-bit 4:2:0, in the Constrained Baseline, Main and High profiles; coded
+fields, monochrome, slice groups and data partitioning are refused. Checked on the A380 (iHD
+25.2.6) against the ITU-T conformance streams of these profiles (the AVCv1 and FRExt suites,
+113 streams, every picture identical to the reference decoder's), and in the tests against
+FFmpeg. About 2.5 ms a 1080p picture, the copy to memory included.
+
+The parsing and the derivation of the reference pictures follow the structure of
+[cros-codecs](https://github.com/chromeos/cros-codecs) (BSD-3-Clause, notice in
+`crates/qdw-video/src/h264/mod.rs`).
 
 ## Hardware support
 

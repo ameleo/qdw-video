@@ -1,6 +1,6 @@
 [package]
 name = "qdw-video-vaapi"
-description = "Low-latency video encoding of a desktop on Intel and AMD GPUs, straight on VA-API"
+description = "Low-latency video encoding of a desktop on Intel and AMD GPUs, straight on VA-API, and H.264 decoding"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

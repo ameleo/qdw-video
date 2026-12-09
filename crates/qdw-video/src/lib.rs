@@ -11,10 +11,13 @@
 //! the errors, the [`VideoEncoder`] trait, and the headers of the streams for the backends
 //! that write them ([`av1`], [`h265`]). The encoders are in the backends' crates:
 //! `qdw-video-vaapi` (Intel and AMD GPUs) and `qdw-video-software` (libvpx, on the CPU).
+//!
+//! It also reads H.264 ([`h264`]) for the decoder of `qdw-video-vaapi`: what a camera sends.
 
 pub mod av1;
 pub mod bits;
 mod error;
+pub mod h264;
 pub mod h265;
 
 pub use error::{Error, Result};

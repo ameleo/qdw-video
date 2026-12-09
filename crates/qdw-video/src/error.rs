@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-/// An encoding error.
+/// An encoding or decoding error.
 #[derive(Debug)]
 pub enum Error {
     /// The device (a GPU's) could not be opened.
@@ -21,6 +21,9 @@ pub enum Error {
     Frame(String),
     /// The encoded frame did not fit its buffer and is lost. The next one is a keyframe.
     Overflow,
+    /// The stream to decode breaks its standard, or misses a picture it needs: decoding
+    /// starts again at the next keyframe.
+    Stream(String),
 }
 
 impl fmt::Display for Error {
@@ -35,6 +38,7 @@ impl fmt::Display for Error {
             Self::Unsupported(what) => write!(f, "not supported: {what}"),
             Self::Frame(what) => write!(f, "bad frame: {what}"),
             Self::Overflow => f.write_str("the encoded frame outgrew its buffer"),
+            Self::Stream(what) => write!(f, "bad stream: {what}"),
         }
     }
 }
