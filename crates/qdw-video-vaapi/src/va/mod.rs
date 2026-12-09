@@ -394,6 +394,90 @@ impl Surface {
     }
 }
 
+/// An image in memory the CPU reads, of one size and pixel format, that a surface's pixels
+/// are copied to.
+pub struct Image {
+    display: Arc<Display>,
+    image: sys::VAImage,
+}
+
+impl Image {
+    /// An image of `width`x`height` pixels in the pixel format `fourcc`, of
+    /// `bits_per_pixel`.
+    pub fn new(
+        display: &Arc<Display>,
+        fourcc: u32,
+        bits_per_pixel: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        let mut format = sys::VAImageFormat {
+            fourcc,
+            byte_order: sys::VA_LSB_FIRST,
+            bits_per_pixel,
+            ..Default::default()
+        };
+        let mut image = sys::VAImage::default();
+        // SAFETY: a format and an image to describe what is created.
+        check("vaCreateImage", unsafe {
+            sys::vaCreateImage(
+                display.raw,
+                &mut format,
+                width as i32,
+                height as i32,
+                &mut image,
+            )
+        })?;
+        Ok(Self {
+            display: display.clone(),
+            image,
+        })
+    }
+
+    /// Copy the top left of `surface` into the image, as much of it as the image holds,
+    /// once what is rendered to the surface is done.
+    pub fn get(&mut self, surface: &Surface) -> Result<()> {
+        // SAFETY: a surface and an image of the same display; vaGetImage waits for the
+        // surface's rendering.
+        check("vaGetImage", unsafe {
+            sys::vaGetImage(
+                self.display.raw,
+                surface.id,
+                0,
+                0,
+                u32::from(self.image.width),
+                u32::from(self.image.height),
+                self.image.image_id,
+            )
+        })
+    }
+
+    /// Give `read` the image's memory, and where each plane is in it: offsets and pitches.
+    pub fn read<R>(&self, read: impl FnOnce(&[u8], &[u32; 3], &[u32; 3]) -> R) -> Result<R> {
+        let mut memory = ptr::null_mut();
+        // SAFETY: the image's buffer, mapped until vaUnmapBuffer below.
+        check("vaMapBuffer", unsafe {
+            sys::vaMapBuffer(self.display.raw, self.image.buf, &mut memory)
+        })?;
+        // SAFETY: the mapping holds `data_size` bytes, read only, until it is unmapped after
+        // `read`, which the slice does not outlive.
+        let data = unsafe {
+            std::slice::from_raw_parts(memory.cast::<u8>(), self.image.data_size as usize)
+        };
+        let result = read(data, &self.image.offsets, &self.image.pitches);
+        // SAFETY: mapped above.
+        unsafe { sys::vaUnmapBuffer(self.display.raw, self.image.buf) };
+        Ok(result)
+    }
+}
+
+impl Drop for Image {
+    fn drop(&mut self) {
+        // SAFETY: our image, destroyed once.
+        unsafe { sys::vaDestroyImage(self.display.raw, self.image.image_id) };
+    }
+}
+
 /// An image derived from a surface, mapped or not: unmapped and destroyed when dropped.
 struct Derived<'a> {
     display: &'a Display,
@@ -439,6 +523,36 @@ impl Context {
                 sys::VA_PROGRESSIVE as i32,
                 ptr::null_mut(),
                 0,
+                &mut id,
+            )
+        };
+        check("vaCreateContext", status)?;
+        Ok(Self {
+            display: config.display.clone(),
+            id,
+        })
+    }
+
+    /// A decoding context for pictures of `width`x`height` pixels, decoded into `targets`.
+    pub fn for_decoding(
+        config: &Config,
+        width: u32,
+        height: u32,
+        targets: &[Surface],
+    ) -> Result<Self> {
+        let mut ids: Vec<sys::VASurfaceID> = targets.iter().map(|surface| surface.id).collect();
+        let mut id = 0;
+        // SAFETY: a configuration of this display, and the list of its surfaces, which
+        // libva reads during the call.
+        let status = unsafe {
+            sys::vaCreateContext(
+                config.display.raw,
+                config.id,
+                width as i32,
+                height as i32,
+                sys::VA_PROGRESSIVE as i32,
+                ids.as_mut_ptr(),
+                ids.len() as i32,
                 &mut id,
             )
         };

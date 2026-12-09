@@ -37,3 +37,10 @@ path = "fuzz_targets/keyframes.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "h264"
+path = "fuzz_targets/h264.rs"
+test = false
+doc = false
+bench = false
