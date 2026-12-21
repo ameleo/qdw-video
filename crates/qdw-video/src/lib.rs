@@ -167,12 +167,14 @@ impl Settings {
         u32::try_from(cap).unwrap_or(u32::MAX)
     }
 
-    /// These settings with `bitrate` and `max_bitrate` within [`Settings::ceiling`]: what
-    /// every encoder opens with.
+    /// These settings with `max_bitrate` at [`Settings::ceiling`] and `bitrate` within it: what
+    /// every encoder opens with. The ceiling then no longer depends on `bitrate`, which
+    /// [`VideoEncoder::set_bitrate`] changes: a session rebuilt later (another frame size)
+    /// says the same level, which covers every bitrate the encoder still accepts.
     pub fn capped(mut self) -> Self {
         let ceiling = self.ceiling();
         self.bitrate = self.bitrate.min(ceiling);
-        self.max_bitrate = self.max_bitrate.min(ceiling);
+        self.max_bitrate = ceiling;
         self
     }
 
@@ -282,6 +284,16 @@ mod tests {
             (capped.bitrate, capped.max_bitrate),
             (160_000_000, 160_000_000)
         );
+        // A start above the maximum: the ceiling stays when the bitrate comes down, as a
+        // session rebuilt with these settings would compute it.
+        let mut opened = Settings {
+            bitrate: 50_000_000,
+            ..settings(Codec::Hevc, false, 1_000_000)
+        }
+        .capped();
+        assert_eq!(opened.ceiling(), 50_000_000);
+        opened.bitrate = 10_000_000;
+        assert_eq!(opened.ceiling(), 50_000_000);
         // A level exists at the ceiling, for the largest screens the levels take.
         let profile = h265::Profile::new(true, false);
         assert!(h265::level(profile, 3440, 1440, 120, u64::from(hevc444.ceiling())).is_some());
