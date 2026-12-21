@@ -235,6 +235,7 @@ impl Encoder {
     /// the first GPU of the host that encodes `settings`.
     pub fn open(device: Option<&Path>, settings: Settings) -> Result<Self> {
         settings.validate()?;
+        let settings = settings.capped();
         let encodes = |display: &Display| {
             encodes(
                 display,

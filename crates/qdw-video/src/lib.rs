@@ -140,11 +140,35 @@ impl Settings {
         Ok(())
     }
 
-    /// The highest bitrate the stream may be set to: `max_bitrate`, or `bitrate` when higher.
-    /// What the stream says a decoder must take, so [`VideoEncoder::set_bitrate`] stays
-    /// within it.
+    /// The highest bitrate the stream may be set to: `max_bitrate`, or `bitrate` when higher,
+    /// within the codec's highest level ([`Settings::codec_ceiling`]). What the stream says a
+    /// decoder must take, so [`VideoEncoder::set_bitrate`] stays within it.
     pub fn ceiling(&self) -> u32 {
-        self.max_bitrate.max(self.bitrate)
+        let asked = self.max_bitrate.max(self.bitrate);
+        self.codec_ceiling().map_or(asked, |cap| asked.min(cap))
+    }
+
+    /// The highest bitrate a stream of this codec, chroma and depth may say, in bit/s: that of
+    /// the highest level the encoders write, in the Main tier (AV1 6.3: 160 Mbit/s; HEVC 6.2:
+    /// 240 Mbit/s in 4:2:0, twice in 4:4:4, 2.5 times in 4:4:4 10 bits). None for VP9, whose levels the encoders
+    /// do not write. Settings beyond it are brought down to it rather than refused, so that a
+    /// generous maximum does not leave the encoder unable to open.
+    pub fn codec_ceiling(&self) -> Option<u32> {
+        let cap = match self.codec {
+            Codec::Av1 => av1::max_bitrate(),
+            Codec::Hevc => h265::max_bitrate(h265::Profile::new(self.full_chroma, self.ten_bits)),
+            Codec::Vp9 => return None,
+        };
+        Some(u32::try_from(cap).unwrap_or(u32::MAX))
+    }
+
+    /// These settings with `bitrate` and `max_bitrate` within [`Settings::ceiling`]: what
+    /// every encoder opens with.
+    pub fn capped(mut self) -> Self {
+        let ceiling = self.ceiling();
+        self.bitrate = self.bitrate.min(ceiling);
+        self.max_bitrate = self.max_bitrate.min(ceiling);
+        self
     }
 
     /// 4:2:0, 8 bits, up to 60 frames a second.
@@ -202,6 +226,57 @@ mod tests {
             stride,
             bottom_up: false,
         }
+    }
+
+    /// A maximum beyond the codec's highest level is brought down to it, not refused: the
+    /// level found at the ceiling (AV1 A.3, H.265 table A.9 and A.10).
+    #[test]
+    fn the_ceiling_stays_within_the_codec_levels() {
+        let settings = |codec, full_chroma, max_bitrate| Settings {
+            full_chroma,
+            max_bitrate,
+            ..Settings::new(codec, 10_000_000)
+        };
+        let av1 = settings(Codec::Av1, false, 200_000_000);
+        assert_eq!(av1.ceiling(), 160_000_000);
+        let hevc = settings(Codec::Hevc, false, 500_000_000);
+        assert_eq!(hevc.ceiling(), 240_000_000);
+        let hevc444 = settings(Codec::Hevc, true, 500_000_000);
+        assert_eq!(hevc444.ceiling(), 480_000_000);
+        let hevc444ten = Settings {
+            ten_bits: true,
+            ..settings(Codec::Hevc, true, 700_000_000)
+        };
+        assert_eq!(hevc444ten.ceiling(), 600_000_000);
+        // VP9: as asked.
+        assert_eq!(
+            settings(Codec::Vp9, false, 500_000_000).ceiling(),
+            500_000_000
+        );
+        // Within the levels: as asked, `bitrate` when higher.
+        assert_eq!(
+            settings(Codec::Hevc, false, 200_000_000).ceiling(),
+            200_000_000
+        );
+        let start_high = Settings {
+            bitrate: 50_000_000,
+            ..settings(Codec::Av1, false, 1_000_000)
+        };
+        assert_eq!(start_high.ceiling(), 50_000_000);
+        // A start beyond the levels comes down too.
+        let capped = Settings {
+            bitrate: 300_000_000,
+            ..av1
+        }
+        .capped();
+        assert_eq!(
+            (capped.bitrate, capped.max_bitrate),
+            (160_000_000, 160_000_000)
+        );
+        // A level exists at the ceiling, for the largest screens the levels take.
+        let profile = h265::Profile::new(true, false);
+        assert!(h265::level(profile, 3440, 1440, 120, u64::from(hevc444.ceiling())).is_some());
+        assert!(h265::level(profile, 3440, 1440, 120, u64::from(hevc444.ceiling()) + 1).is_none());
     }
 
     #[test]

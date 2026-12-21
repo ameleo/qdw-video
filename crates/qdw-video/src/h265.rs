@@ -452,6 +452,16 @@ const LEVELS: [(u8, u64, u64, u64); 13] = [
     (186, 35_651_584, 4_278_190_080, 240_000),
 ];
 
+/// The highest bitrate, in bit/s, a level of the Main tier allows in `profile`: the highest
+/// MaxBR times the profile's CpbVclFactor (A.4.2).
+pub fn max_bitrate(profile: Profile) -> u64 {
+    LEVELS
+        .iter()
+        .map(|&(.., max_bitrate)| max_bitrate * profile.cpb_vcl_factor())
+        .max()
+        .unwrap_or(0)
+}
+
 /// The lowest level (`general_level_idc`) of the Main tier that allows coded pictures of
 /// this size, this many a second, at up to `bitrate` bit/s in `profile` (A.4.1, A.4.2);
 /// none when even the highest does not. The bitrate limit is the level's MaxBR times the
