@@ -62,6 +62,11 @@ pub struct Frame<'a> {
 /// no size computed from it overflows.
 pub const MAX_SIDE: u32 = 16384;
 
+/// The highest bitrate of VP9's highest level, 6.2, in bit/s: 480 Mbit/s (the WebM project's
+/// VP9 levels, defined for profiles 0 and 2, taken for profile 1 as well). A VP9 stream says
+/// no level, so this is a convention, keeping VP9 within the same kind of bound as the others.
+pub const VP9_MAX_BITRATE: u64 = 480_000_000;
+
 /// The most frames encoded in a second that [`Settings::framerate`] may say.
 pub const MAX_FRAMERATE: u32 = 240;
 
@@ -144,22 +149,22 @@ impl Settings {
     /// within the codec's highest level ([`Settings::codec_ceiling`]). What the stream says a
     /// decoder must take, so [`VideoEncoder::set_bitrate`] stays within it.
     pub fn ceiling(&self) -> u32 {
-        let asked = self.max_bitrate.max(self.bitrate);
-        self.codec_ceiling().map_or(asked, |cap| asked.min(cap))
+        self.max_bitrate.max(self.bitrate).min(self.codec_ceiling())
     }
 
-    /// The highest bitrate a stream of this codec, chroma and depth may say, in bit/s: that of
+    /// The highest bitrate a stream of this codec, chroma and depth may take, in bit/s: that of
     /// the highest level the encoders write, in the Main tier (AV1 6.3: 160 Mbit/s; HEVC 6.2:
-    /// 240 Mbit/s in 4:2:0, twice in 4:4:4, 2.5 times in 4:4:4 10 bits). None for VP9, whose levels the encoders
-    /// do not write. Settings beyond it are brought down to it rather than refused, so that a
-    /// generous maximum does not leave the encoder unable to open.
-    pub fn codec_ceiling(&self) -> Option<u32> {
+    /// 240 Mbit/s in 4:2:0, twice in 4:4:4, 2.5 times in 4:4:4 10 bits), and for VP9 that of
+    /// the WebM project's highest level ([`VP9_MAX_BITRATE`]). Settings beyond it are brought
+    /// down to it rather than refused, so that a generous maximum does not leave the encoder
+    /// unable to open.
+    pub fn codec_ceiling(&self) -> u32 {
         let cap = match self.codec {
             Codec::Av1 => av1::max_bitrate(),
             Codec::Hevc => h265::max_bitrate(h265::Profile::new(self.full_chroma, self.ten_bits)),
-            Codec::Vp9 => return None,
+            Codec::Vp9 => VP9_MAX_BITRATE,
         };
-        Some(u32::try_from(cap).unwrap_or(u32::MAX))
+        u32::try_from(cap).unwrap_or(u32::MAX)
     }
 
     /// These settings with `bitrate` and `max_bitrate` within [`Settings::ceiling`]: what
@@ -248,10 +253,14 @@ mod tests {
             ..settings(Codec::Hevc, true, 700_000_000)
         };
         assert_eq!(hevc444ten.ceiling(), 600_000_000);
-        // VP9: as asked.
+        // VP9: the WebM project's level 6.2, whatever the chroma.
         assert_eq!(
             settings(Codec::Vp9, false, 500_000_000).ceiling(),
-            500_000_000
+            480_000_000
+        );
+        assert_eq!(
+            settings(Codec::Vp9, true, 400_000_000).ceiling(),
+            400_000_000
         );
         // Within the levels: as asked, `bitrate` when higher.
         assert_eq!(

@@ -26,8 +26,9 @@ follows the one they really come at.
 
 The bitrate stays within the codec's highest level in the Main tier: 160 Mbit/s in AV1 (level
 6.3), 240 Mbit/s in HEVC (level 6.2), twice that in 4:4:4 and 2.5 times in 4:4:4 10 bits. A
-higher maximum is brought down to it (`Settings::codec_ceiling`) rather than refused. VP9 has
-no such limit here: its streams carry no level.
+higher maximum is brought down to it (`Settings::codec_ceiling`) rather than refused. VP9
+streams say no level; they are kept within the WebM project's highest VP9 level (6.2), 480
+Mbit/s, all the same.
 
 ```rust
 use qdw_video::{Codec, Settings, VideoEncoder};
