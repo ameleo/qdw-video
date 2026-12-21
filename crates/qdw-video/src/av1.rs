@@ -663,6 +663,16 @@ const LEVELS: [Level; 14] = [
     ),
 ];
 
+/// The highest bitrate, in bit/s, a level of the Main tier allows in the Main profile: the
+/// highest MainMbps (A.3).
+pub fn max_bitrate() -> u64 {
+    LEVELS
+        .iter()
+        .map(|l| l.bitrate * 100_000)
+        .max()
+        .unwrap_or(0)
+}
+
 /// The lowest level (`seq_level_idx`) of the Main tier that allows the frames of `sequence`,
 /// this many a second, at up to `bitrate` bit/s (A.3, profile 0); none when even the highest
 /// does not, or when the frames break a constraint of every level (a side under 16, a tile
@@ -785,6 +795,10 @@ mod tests {
         // 4K at 75 frames a second: level 5.2, in two tiles for the decoders' parallelism
         // (A.3).
         assert_eq!(level_of(3840, 2160, 75, 10_000_000), Some(14));
+        // The highest MainMbps, 160 (levels 6.2 and 6.3): a level up to it, none past it.
+        assert_eq!(super::max_bitrate(), 160_000_000);
+        assert_eq!(level_of(3440, 1440, 120, 160_000_000), Some(18));
+        assert_eq!(level_of(1264, 680, 120, 160_000_001), None);
     }
 
     /// More tiles than the minimum where one would be too large for the frame rate, or past

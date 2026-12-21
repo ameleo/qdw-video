@@ -35,6 +35,7 @@ impl CpuEncoder {
             )));
         }
         settings.validate()?;
+        let settings = settings.capped();
         if settings.ten_bits {
             return Err(Error::Unsupported(
                 "VP9 in 10 bits on the CPU (profiles 2 and 3)".into(),
