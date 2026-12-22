@@ -55,6 +55,45 @@ CPU, the conversion is the same, on several threads.
 Measured at 3440x1440: HEVC 4:4:4 from memory, about 10 ms a frame on the A380, 2 of them the
 copy; VP9 4:4:4 about 20 ms on the A380, 40 to 50 on the CPU (five or six cores).
 
+## Quality against bitrate
+
+Each encoder at a constant bitrate of 2, 4 and 8 Mbit/s, fed in real time, against x264
+(`-preset veryfast -tune zerolatency`, bitrate, maximum rate and buffer at the target) as the
+H.264 reference. Two 1080p scenes: a page of small coloured text-like marks scrolling by 6 rows
+a frame (300 frames at 30 fps), and 10 s of the
+[Sintel trailer](https://download.blender.org/durian/trailer/) (© Blender Foundation,
+CC BY 3.0). Each stream is decoded to raw YUV and compared frame for frame with what went in.
+Higher is better; each point is placed at the bitrate the encoder actually used.
+
+![Scrolling text: PSNR of the luma plane against bitrate](docs/images/quality-text.svg)
+
+![Coloured text: PSNR of the U plane against bitrate](docs/images/quality-text-colour.svg)
+
+![Video: VMAF against bitrate](docs/images/quality-video.svg)
+
+| Scene, score | Target | AV1 | VP9 | VP9 4:4:4 | HEVC | HEVC 4:4:4 | x264 |
+|---|---|---|---|---|---|---|---|
+| Text, PSNR-Y (dB) | 2 Mbit/s | **38.2** | 28.4 | 26.2 | 23.9 | 23.5 | 22.3 |
+| | 4 Mbit/s | **45.7** | 36.0 | 32.3 | 28.2 | 28.0 | 31.1 |
+| | 8 Mbit/s | **52.7** (4.2 used) | 44.6 (5.0 used) | 41.5 | 32.4 | 32.0 | 39.5 |
+| Text, PSNR-U (dB) | 2 Mbit/s | 25.5 | 25.2 | 27.8 | 25.4 | **28.3** | 25.2 |
+| | 4 Mbit/s | 25.8 | 25.7 | 32.2 | 25.7 | **33.3** | 26.0 |
+| | 8 Mbit/s | 25.8 | 25.8 | **41.1** | 25.8 | 37.4 | 26.5 |
+| Video, VMAF | 2 Mbit/s | **97.6** | 96.1 | 94.9 | 96.2 | 95.3 | 85.7 |
+| | 4 Mbit/s | 98.6 | 98.2 | 97.9 | **98.7** | 98.4 | 96.4 |
+| | 8 Mbit/s | 99.0 | 98.9 | 98.7 | **99.1** | 99.0 | 98.7 |
+
+On text, AV1 at 2 Mbit/s is close to x264 at 8; on video, the hardware encoders at 2 Mbit/s
+are above x264 at 4. In 4:2:0 the colour planes stay near 26 dB whatever the bitrate; 4:4:4
+is what keeps coloured text sharp. On this GPU, HEVC is weak on scrolling text. Encoding a
+1080p frame took 4.2 to 4.9 ms in AV1 and HEVC, 8.3 to 10.3 ms in VP9.
+
+Measured on 2026-12-22 with qdw-video 0.3.1: Intel Arc A380, iHD 25.2.6, Enterprise Linux 10,
+Intel Core i5-13400F; x264 0.164, FFmpeg 7.1.5, libvmaf 3.0.0 (default model), dav1d 1.5.4.
+One clip of each kind, at one resolution, on one GPU. VMAF is trained on natural video, so the
+text scene is scored with PSNR; the Sintel clip already carries its own H.264 artefacts.
+[`measure.sh`](crates/qdw-video-conformance/README.md) repeats the measurement.
+
 ## Decoding H.264
 
 `H264Decoder` decodes an H.264 byte stream on the GPU, one access unit at a time, and gives
