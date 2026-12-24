@@ -10,7 +10,8 @@ use std::process::{Command, Stdio};
 
 use qdw_video::Error;
 use qdw_video::bits::{BitWriter, nal_unit};
-use qdw_video::h264::stream::nal_units;
+use qdw_video::h264::params::Sps;
+use qdw_video::h264::stream::{NalUnit, nal_units};
 use qdw_video_conformance::h264_access_units;
 use qdw_video_vaapi::{DecodedFrame, H264Decoder};
 
@@ -192,6 +193,35 @@ fn x264_high_with_b_pictures() {
     matches_ffmpeg(&stream, (352, 288), 30, 3);
 }
 
+/// Pictures waiting for their output when an IDR picture of another crop comes keep their own:
+/// 320x240 then 312x240, both coded in 20x15 macroblocks.
+#[test]
+fn a_new_crop_leaves_the_pictures_before() {
+    let options = [
+        "-c:v",
+        "libx264",
+        "-profile:v",
+        "main",
+        "-bf",
+        "2",
+        "-threads",
+        "1",
+    ];
+    let (Some(mut decoder), Some(wide), Some(narrow)) = (
+        decoder(),
+        encode("320x240", 10, &options),
+        encode("312x240", 10, &options),
+    ) else {
+        return;
+    };
+    let units = h264_access_units(&[wide, narrow].concat());
+    let widths: Vec<u32> = decode(&mut decoder, &units)
+        .iter()
+        .map(|frame| frame.width)
+        .collect();
+    assert_eq!(widths, [[320; 10], [312; 10]].concat());
+}
+
 /// A lost picture is an error, as is every picture after it, until a keyframe; the decoder
 /// then goes on.
 #[test]
@@ -332,6 +362,44 @@ fn parameter_sets_do_not_change_within_a_picture() {
         );
     }
     assert_eq!(decode(&mut decoder, &[stream]).len(), 1);
+}
+
+/// VA-API takes the length of a slice's header in 16 bits: a longer one, of thousands of marking
+/// commands, is refused rather than cut.
+#[test]
+fn a_long_slice_header_is_refused() {
+    let (Some(mut decoder), Some(units)) = (decoder(), ten_pictures()) else {
+        return;
+    };
+    let sps = nal_units(&units[0])
+        .find(|unit| unit[0] & 0x1f == 7)
+        .map(|unit| Sps::parse(&NalUnit::parse(unit).unwrap().rbsp()).unwrap())
+        .unwrap();
+    assert_eq!(sps.pic_order_cnt_type, 2);
+    let slice = |commands: u32| {
+        let mut slice = BitWriter::new();
+        slice.ue(0); // first_mb_in_slice
+        slice.ue(5); // slice_type: P
+        slice.ue(0);
+        slice.bits(1, sps.max_frame_num().ilog2()); // frame_num
+        slice.flag(false); // num_ref_idx_active_override_flag
+        slice.flag(false); // ref_pic_list_modification_flag_l0
+        slice.flag(true); // adaptive_ref_pic_marking_mode_flag
+        for _ in 0..commands {
+            slice.ue(1); // memory_management_control_operation
+            slice.ue(0); // difference_of_pic_nums_minus1
+        }
+        slice.ue(0);
+        slice.se(0); // slice_qp_delta
+        slice.ue(1); // disable_deblocking_filter_idc
+        slice.trailing_bits();
+        [nal_unit(&[0x61], &slice.into_bytes()), partition()].concat()
+    };
+    // Four bits a command.
+    for (commands, why) in [(16_000, "data partitioning"), (17_000, "bit_offset")] {
+        decoder.decode(&units[0]).unwrap();
+        refused(decoder.decode(&slice(commands)), why);
+    }
 }
 
 #[test]

@@ -918,6 +918,26 @@ mod tests {
         assert!(dpb.start(&sps, &h, 1, false).is_err());
     }
 
+    /// The output order of a picture order count of type 2 is the decoding order: the pictures
+    /// come out at once, without a VUI or with one that allows more.
+    #[test]
+    fn frames_of_order_type_2_come_out_at_once() {
+        for restriction in [None, Some((4, 4))] {
+            let mut sps = sps(2, 1, 0);
+            sps.bitstream_restriction = restriction;
+            let mut dpb = Dpb::new();
+            dpb.configure(&sps);
+            for n in 0..20 {
+                let h = if n % 10 == 0 {
+                    header(SliceType::I, 0, 0, idr())
+                } else {
+                    header(SliceType::P, n % 10, 0, Some(Marking::SlidingWindow))
+                };
+                assert_eq!(decode(&mut dpb, &sps, &h, n), [n], "{restriction:?}");
+            }
+        }
+    }
+
     /// I0 P4 B2 b1 b3 (by picture order count), B2 a reference.
     #[test]
     fn b_frames_are_reordered() {

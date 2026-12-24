@@ -265,4 +265,16 @@ fn buffers_too_small_are_refused() {
         ..buffer
     };
     assert!(encoder.import(&late).is_err());
+    // Within the buffer, but longer than any encoder takes.
+    let long = DmaBuf {
+        width: 16385,
+        height: 1,
+        stride: 16385 * 4,
+        size: 16385 * 4,
+        ..buffer
+    };
+    let Err(error) = encoder.import(&long) else {
+        panic!("16385 pixels wide, imported");
+    };
+    assert!(error.to_string().contains("each side"), "{error}");
 }

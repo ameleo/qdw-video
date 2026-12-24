@@ -87,12 +87,8 @@ pub(crate) struct Vpx {
 unsafe impl Send for Vpx {}
 
 impl Vpx {
+    /// An encoder of `settings`, checked before: 8 bits.
     pub fn new(settings: &Settings, width: u32, height: u32) -> Result<Self> {
-        if settings.ten_bits {
-            return Err(Error::Unsupported(
-                "VP9 in 10 bits (profiles 2 and 3)".into(),
-            ));
-        }
         // SAFETY: the VP9 encoder's interface, static in libvpx.
         let interface = unsafe { sys::vpx_codec_vp9_cx() };
         let mut config = sys::vpx_codec_enc_cfg_t::default();
@@ -193,11 +189,9 @@ impl Vpx {
         })
     }
 
-    /// Encode `frame`, which must be of the encoder's size; as a keyframe when asked.
+    /// Encode `frame`, which must be of the encoder's size ([`Vpx::takes`]); as a keyframe when
+    /// asked.
     pub fn encode(&mut self, frame: &Frame<'_>, keyframe: bool) -> Result<Packet> {
-        if (frame.width, frame.height) != (self.width, self.height) {
-            return Err(Error::Frame("not the encoder's size".into()));
-        }
         let plane = |index| {
             let (start, len) = self.plane(index);
             Plane {

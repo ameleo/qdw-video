@@ -374,9 +374,11 @@ impl Sps {
         matches!(self.profile_idc, 44 | 86 | 100 | 110 | 122 | 244) && self.constraint_set(3)
     }
 
-    /// max_num_reorder_frames, or what E.2.1 infers when it is not sent.
+    /// max_num_reorder_frames, or what E.2.1 infers when it is not sent; 0 for a picture order
+    /// count of type 2, whose output order is the decoding order (8.2.1.3, note 3).
     pub fn max_num_reorder_frames(&self) -> u32 {
         match self.bitstream_restriction {
+            _ if self.pic_order_cnt_type == 2 => 0,
             Some((reorder, _)) => reorder,
             None if self.intra_only() => 0,
             None => self.max_dpb_frames(),
@@ -647,6 +649,10 @@ pub(crate) mod tests {
     fn inferred_buffering_is_the_levels() {
         let mut sps = camera_sps();
         sps.bitstream_restriction = None;
+        // Type 2: nothing is reordered, whatever the buffer.
+        assert_eq!(sps.max_num_reorder_frames(), 0);
+        assert_eq!(sps.dpb_size(), 4);
+        sps.pic_order_cnt_type = 0;
         assert_eq!(sps.max_num_reorder_frames(), 4);
         assert_eq!(sps.dpb_size(), 4);
         // Level 1b, as level_idc 11 with constraint_set3_flag says in Baseline.
