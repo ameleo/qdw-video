@@ -110,8 +110,9 @@ pub struct Tiles {
     /// What the frame header says only when there is more than one tile: the bytes of each
     /// tile's size, less one.
     pub size_bytes_minus_1: u32,
-    /// The luma samples of the largest tile, cropped to the frame: what A.3 bounds with the
-    /// frame rate.
+    /// MaxTileSizeInLumaSamples (A.3), which A.3 bounds with the frame rate: the largest
+    /// TileWidth * TileHeight, which end with the frame's MiCols and MiRows, whole blocks of 8
+    /// pixels.
     pub largest: u64,
     /// The width and height of the narrowest and the shortest tile, cropped to the frame.
     pub smallest: (u32, u32),
@@ -156,10 +157,11 @@ impl Tiles {
                 .map(|start| size.min(count - start))
                 .collect()
         };
-        // The pixels of each tile along one side, cropped to the frame: the first is the
-        // largest, the last the smallest.
-        let cropped = |sizes: &[u32], pixels: u32| -> (u32, u32) {
-            let first = (sizes[0] << SB_SIZE_LOG2).min(pixels);
+        // The pixels of tiles along one side: the first, the largest, up to the end of the
+        // frame's blocks (TileWidth or TileHeight, A.3); the last, the smallest, cropped to the
+        // frame (CroppedTileWidth or CroppedTileHeight).
+        let extents = |sizes: &[u32], pixels: u32| -> (u32, u32) {
+            let first = (sizes[0] << SB_SIZE_LOG2).min(pixels.next_multiple_of(8));
             let last_start: u32 = sizes[..sizes.len() - 1].iter().sum::<u32>() << SB_SIZE_LOG2;
             (first, pixels - last_start.min(pixels))
         };
@@ -167,8 +169,8 @@ impl Tiles {
             (min_cols_log2, min_tiles_log2.saturating_sub(min_cols_log2));
         loop {
             let (widths, heights) = (split(sb_cols, cols_log2), split(sb_rows, rows_log2));
-            let (widest, narrowest) = cropped(&widths, width);
-            let (tallest, shortest) = cropped(&heights, height);
+            let (widest, narrowest) = extents(&widths, width);
+            let (tallest, shortest) = extents(&heights, height);
             let largest = u64::from(widest) * u64::from(tallest);
             let fits = widths[0] * heights[0] <= max_tile_area_sb
                 && largest * u64::from(framerate) <= MAX_TILE_RATE;
@@ -816,6 +818,11 @@ mod tests {
         assert_eq!((fast.cols_log2, fast.rows_log2), (1, 0));
         assert_eq!(fast.widths, [30, 30]);
         assert!(fast.largest * 75 <= MAX_TILE_RATE);
+        // A.3 counts whole blocks of 8 pixels: the 2185 rows are 2192, which take one tile past
+        // the bound at 70 frames a second (589,209,600 samples), as 2185 would not
+        // (587,328,000).
+        let odd = tiles((3840, 2185), 70);
+        assert_eq!((odd.count(), odd.largest), (2, 1920 * 2192));
         // 63x73 superblocks: the minimum (one column, two rows) gives tiles of 63x37 = 2331
         // superblocks, over 2304: two columns.
         let odd = tiles((4032, 4640), 30);

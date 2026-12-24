@@ -82,6 +82,9 @@ struct Session {
     context: Context,
     image: Image,
     surfaces: Vec<Surface>,
+    /// The crop of the picture each surface holds ([`Sps::visible`]): a picture may wait for
+    /// its output past an IDR picture of another crop.
+    visible: Vec<(u32, u32, u32, u32)>,
     _config: Config,
     sps: Sps,
 }
@@ -115,6 +118,7 @@ impl Session {
             context,
             image,
             surfaces,
+            visible: vec![sps.visible(); count],
             _config: config,
             sps: sps.clone(),
         })
@@ -141,7 +145,7 @@ impl Session {
     /// The picture of `surface`, copied to memory and cropped.
     fn read(&mut self, surface: usize) -> Result<DecodedFrame> {
         self.image.get(&self.surfaces[surface])?;
-        let (left, top, width, height) = self.sps.visible();
+        let (left, top, width, height) = self.visible[surface];
         // NV12 has a chroma sample for two by two pixels: an even crop.
         let (left, top) = (left & !1, top & !1);
         let (width, height) = ((width + 1) & !1, (height + 1) & !1);
@@ -383,7 +387,7 @@ impl H264Decoder {
             ));
         }
         let lists = self.dpb.reference_lists(&sps, &header, &picture.current)?;
-        let parameters = slice_parameters(unit, &header, &sps, &surfaces, &lists);
+        let parameters = slice_parameters(unit, &header, &sps, &surfaces, &lists)?;
         // SAFETY: the structure libva defines for the type.
         let buffer = unsafe {
             Buffer::parameter(
@@ -451,12 +455,13 @@ impl H264Decoder {
         // A surface the buffer does not hold.
         let session = self
             .session
-            .as_ref()
+            .as_mut()
             .expect("a session after an IDR picture");
         let held: Vec<usize> = self.dpb.pictures().copied().collect();
         let surface = (0..session.surfaces.len())
             .find(|index| !held.contains(index))
             .ok_or_else(|| Error::Stream("every surface holds a picture".into()))?;
+        session.visible[surface] = sps.visible();
         let surface_id = session.surfaces[surface].id();
         let parameters = picture_parameters(
             sps,
@@ -667,20 +672,24 @@ fn iq_matrix(pps: &Pps) -> sys::VAIQMatrixBufferH264 {
     matrix
 }
 
-/// The slice parameters (va.h's `VASliceParameterBufferH264`).
+/// The slice parameters (va.h's `VASliceParameterBufferH264`); an error when the slice's header
+/// or its first macroblock is past their 16 bits.
 fn slice_parameters(
     unit: &NalUnit<'_>,
     header: &SliceHeader,
     sps: &Sps,
     surfaces: &[sys::VASurfaceID],
     lists: &[Vec<Option<&Frame<usize>>>; 2],
-) -> sys::VASliceParameterBufferH264 {
+) -> Result<sys::VASliceParameterBufferH264> {
+    let short = |value: usize, what: &str| {
+        u16::try_from(value).map_err(|_| Error::Unsupported(format!("{what} {value}")))
+    };
     let mut parameters = sys::VASliceParameterBufferH264 {
         slice_data_size: unit.bytes.len() as u32,
         slice_data_offset: 0,
         slice_data_flag: sys::VA_SLICE_DATA_FLAG_ALL,
-        slice_data_bit_offset: header.header_bits as u16,
-        first_mb_in_slice: header.first_mb_in_slice as u16,
+        slice_data_bit_offset: short(header.header_bits, "slice_data_bit_offset")?,
+        first_mb_in_slice: short(header.first_mb_in_slice as usize, "first_mb_in_slice")?,
         slice_type: header.slice_type as u8,
         direct_spatial_mv_pred_flag: header.direct_spatial_mv_pred_flag.into(),
         num_ref_idx_l0_active_minus1: header.num_ref_idx_l0_active_minus1 as u8,
@@ -737,7 +746,7 @@ fn slice_parameters(
             }
         }
     }
-    parameters
+    Ok(parameters)
 }
 
 /// A weight and an offset, from −128 to 127 each (7.4.3.2), or a default weight of up to 128.

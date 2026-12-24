@@ -70,17 +70,22 @@ pub const VP9_MAX_BITRATE: u64 = 480_000_000;
 /// The most frames encoded in a second that [`Settings::framerate`] may say.
 pub const MAX_FRAMERATE: u32 = 240;
 
+/// Whether pictures of this size can be encoded: each side from 1 to [`MAX_SIDE`].
+pub fn validate_size(width: u32, height: u32) -> Result<()> {
+    if !(1..=MAX_SIDE).contains(&width) || !(1..=MAX_SIDE).contains(&height) {
+        return Err(Error::Frame(format!(
+            "{width}x{height} pixels: each side from 1 to {MAX_SIDE}"
+        )));
+    }
+    Ok(())
+}
+
 impl Frame<'_> {
     /// Whether the frame can be encoded: a size from 1 to [`MAX_SIDE`], rows at least as long
     /// as their pixels, and `pixels` long enough for every row. Every encoder checks it before
     /// it looks at the frame.
     pub fn validate(&self) -> Result<()> {
-        if !(1..=MAX_SIDE).contains(&self.width) || !(1..=MAX_SIDE).contains(&self.height) {
-            return Err(Error::Frame(format!(
-                "{}x{} pixels: each side from 1 to {MAX_SIDE}",
-                self.width, self.height
-            )));
-        }
+        validate_size(self.width, self.height)?;
         // No overflow: at most MAX_SIDE * 4 bytes a row.
         let row = self.width as usize * 4;
         if self.stride < row {

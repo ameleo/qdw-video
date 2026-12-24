@@ -100,8 +100,9 @@ text scene is scored with PSNR; the Sintel clip already carries its own H.264 ar
 each picture back in memory, as NV12, cropped: a WebRTC client's camera, made a camera of the
 guest. The stream is read and the reference pictures derived here, from Rec. ITU-T H.264
 (V16, 06/2026); the GPU decodes the macroblocks. A picture comes out as soon as the stream
-lets it (at once when its VUI says nothing is reordered). After a lost picture, the pictures
-that need it are refused until the next IDR picture: the caller asks for a keyframe.
+lets it (at once when nothing is reordered: its VUI says so, or its picture order count is of
+type 2). After a lost picture, the pictures that need it are refused until the next IDR
+picture: the caller asks for a keyframe.
 
 The stream may come from anyone: each call takes one access unit, with one picture, so that a
 few bytes cannot decode to gigabytes. A picture of more slices than macroblocks, a PPS past

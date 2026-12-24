@@ -16,9 +16,6 @@ pub(crate) const ENTRYPOINT: sys::VAEntrypoint = sys::VAEntrypointEncSliceLP;
 /// the rate control plans for pictures predicted from the one before.
 pub(crate) const INTRA_PERIOD: u32 = 1024;
 
-/// Check that the GPU encodes `profile` with pictures of the family `rt_format`, at a
-/// constant bitrate, and takes `headers` (`VA_ENC_PACKED_HEADER_*`, none when 0) from the
-/// application; `what` names the codec and profile in the error.
 /// The VA rate control mode of `settings`.
 pub(crate) fn rate_control_mode(settings: &crate::Settings) -> u32 {
     if settings.variable_bitrate {
@@ -28,6 +25,9 @@ pub(crate) fn rate_control_mode(settings: &crate::Settings) -> u32 {
     }
 }
 
+/// Check that the GPU encodes `profile` with pictures of the family `rt_format`, in the
+/// mode `rate_control`, and takes `headers` (`VA_ENC_PACKED_HEADER_*`, none when 0) from the
+/// application; `what` names the codec and profile in the error.
 pub(crate) fn check(
     display: &Display,
     profile: sys::VAProfile,
@@ -92,9 +92,8 @@ pub(crate) struct RateControl {
     interval: f64,
     /// The last three times between frames, the latest last.
     recent: [f64; 3],
-    /// The bitrate, in bit/s, and the frame rate the encoder was last told; 0 before the
-    /// first frame.
-    told: (u32, u32),
+    /// The frame rate the encoder was last told; 0 before the first frame.
+    told: u32,
     /// The bitrate changed since the encoder was last told.
     changed: bool,
     /// Frames the guest drew but the caller did not encode (dropped) since the last frame.
@@ -115,7 +114,7 @@ impl RateControl {
             last_frame: None,
             interval: 1.0 / f64::from(framerate),
             recent: [1.0 / f64::from(framerate); 3],
-            told: (0, 0),
+            told: 0,
             changed: false,
             skipped: 0,
         }
@@ -188,7 +187,7 @@ impl RateControl {
 
     /// Whether the encoder should be told the frame rate again: it moved by `RETELL_SHARE`.
     fn retell(&self) -> bool {
-        let (now, told) = (f64::from(self.told_framerate()), f64::from(self.told.1));
+        let (now, told) = (f64::from(self.told_framerate()), f64::from(self.told));
         (now - told).abs() > told * RETELL_SHARE
     }
 
@@ -228,7 +227,7 @@ impl RateControl {
             // ParseMiscParamFR), and keeps spending for the old one: measured on an Intel Arc
             // A380, started at 60 frames a second and told 25, AV1 filled a third of its
             // bitrate.
-            let new_rate = self.told_framerate() != self.told.1;
+            let new_rate = self.told_framerate() != self.told;
             // SAFETY: both views of the union are plain integers.
             unsafe { rate.rc_flags.bits.set_reset(new_rate.into()) };
             let hrd = sys::VAEncMiscParameterHRD {
@@ -274,7 +273,7 @@ impl RateControl {
     /// The encoder was given the buffers of a picture, a keyframe's when `keyframe`.
     pub fn told(&mut self, keyframe: bool) {
         if keyframe || self.changed || self.retell() {
-            self.told = (self.bitrate, self.told_framerate());
+            self.told = self.told_framerate();
             self.changed = false;
         }
     }
@@ -323,7 +322,7 @@ mod tests {
             last_frame: None,
             interval: 1.0 / f64::from(framerate),
             recent: [1.0 / f64::from(framerate); 3],
-            told: (0, 0),
+            told: 0,
             changed: false,
             skipped: 0,
         }
@@ -402,7 +401,7 @@ mod tests {
     fn the_encoder_is_told_again_when_the_rate_moves() {
         let mut rate = rate_control(60);
         rate.told(true);
-        assert_eq!(rate.told, (10_000_000, 60));
+        assert_eq!(rate.told, 60);
         assert!(!rate.retell());
         // Within a tenth: not again.
         rate.interval = 1.0 / 56.0;
@@ -410,13 +409,13 @@ mod tests {
         rate.interval = 1.0 / 30.0;
         assert!(rate.retell());
         rate.told(false);
-        assert_eq!(rate.told, (10_000_000, 30));
+        assert_eq!(rate.told, 30);
         assert!(!rate.retell());
         // A new bitrate is told with the next frame, the frame rate with it.
         rate.set_bitrate(5_000_000);
         assert!(rate.changed);
         rate.told(false);
-        assert_eq!(rate.told, (5_000_000, 30));
+        assert_eq!(rate.told, 30);
         assert!(!rate.changed);
     }
 }

@@ -282,9 +282,7 @@ impl Encoder {
                 String::from_utf8_lossy(&buffer.fourcc.to_le_bytes())
             ))
         })?;
-        if buffer.width == 0 || buffer.height == 0 {
-            return Err(Error::Frame("no pixels".into()));
-        }
+        qdw_video::validate_size(buffer.width, buffer.height)?;
         if !single_plane(buffer.modifier) {
             return Err(Error::Unsupported(format!(
                 "DMA-BUF modifier {:#x}: compressed, or unknown",
@@ -334,11 +332,9 @@ impl Encoder {
         session.codec.encode(keyframe)
     }
 
-    /// What encodes frames of this format and size: the current session, or a new one.
+    /// What encodes frames of this format and size, checked before: the current session, or a
+    /// new one.
     fn session(&mut self, format: PixelFormat, width: u32, height: u32) -> Result<&mut Session> {
-        if width == 0 || height == 0 {
-            return Err(Error::Frame("no pixels".into()));
-        }
         if self
             .session
             .as_ref()
