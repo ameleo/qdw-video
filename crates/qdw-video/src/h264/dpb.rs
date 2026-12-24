@@ -185,34 +185,49 @@ impl<T: Clone> Dpb<T> {
     }
 
     /// The decoding process for gaps in frame_num (8.2.5.2), with the storage of C.4.2.
+    ///
+    /// A gap may leave out up to MaxFrameNum - 2 frames, 65534, for a slice of a few bytes.
+    /// Only the first and the last max_num_ref_frames of them are gone through: the first
+    /// slide out every short-term frame before the gap, and the last every other inferred
+    /// frame. Those between change nothing that lasts; a picture order count of theirs past 32
+    /// bits, which no valid stream has, goes unseen.
     fn fill_gap(&mut self, sps: &Sps, frame_num: u32, output: &mut Vec<T>) -> Result<()> {
         let max_frame_num = sps.max_frame_num();
-        let mut unused = (self.prev_ref_frame_num + 1) % max_frame_num;
-        while unused != frame_num {
-            // The count as for a reference frame with zero deltas.
-            let header = SliceHeader {
-                frame_num: unused,
-                ..gap_header()
-            };
-            let inferred = self.order_count(sps, &header, 1, false)?;
-            self.sliding_window(sps, unused)?;
-            self.remove_unneeded();
-            while self.frames.len() >= self.size {
-                self.bump(output)?;
-            }
-            self.frames.push(Frame {
-                picture: None,
-                frame_num: unused,
-                top_field_order_cnt: inferred.top_field_order_cnt,
-                bottom_field_order_cnt: inferred.bottom_field_order_cnt,
-                reference: Reference::ShortTerm,
-                needed_for_output: false,
-            });
-            self.prev_ref_frame_num = unused;
-            self.order.prev_frame_num = unused;
-            self.order.prev_frame_num_offset = inferred.frame_num_offset;
-            unused = (unused + 1) % max_frame_num;
+        let first = (self.prev_ref_frame_num + 1) % max_frame_num;
+        let missing = (frame_num + max_frame_num - first) % max_frame_num;
+        let window = sps.max_num_ref_frames.max(1);
+        let head = missing.min(window);
+        let tail = missing.saturating_sub(window).max(head);
+        for n in (0..head).chain(tail..missing) {
+            self.infer_frame(sps, (first + n) % max_frame_num, output)?;
         }
+        Ok(())
+    }
+
+    /// Infer the "non-existing" frame numbered `unused` (8.2.5.2).
+    fn infer_frame(&mut self, sps: &Sps, unused: u32, output: &mut Vec<T>) -> Result<()> {
+        // The count as for a reference frame with zero deltas.
+        let header = SliceHeader {
+            frame_num: unused,
+            ..gap_header()
+        };
+        let inferred = self.order_count(sps, &header, 1, false)?;
+        self.sliding_window(sps, unused)?;
+        self.remove_unneeded();
+        while self.frames.len() >= self.size {
+            self.bump(output)?;
+        }
+        self.frames.push(Frame {
+            picture: None,
+            frame_num: unused,
+            top_field_order_cnt: inferred.top_field_order_cnt,
+            bottom_field_order_cnt: inferred.bottom_field_order_cnt,
+            reference: Reference::ShortTerm,
+            needed_for_output: false,
+        });
+        self.prev_ref_frame_num = unused;
+        self.order.prev_frame_num = unused;
+        self.order.prev_frame_num_offset = inferred.frame_num_offset;
         Ok(())
     }
 
@@ -1093,5 +1108,65 @@ mod tests {
             .collect();
         assert_eq!(frames, [(3, None), (4, Some(4))]);
         assert_eq!(dpb.references().count(), 1);
+    }
+
+    /// A gap gone through by its ends leaves the buffer as every missing frame does: the same
+    /// frames, counts and pictures output, whatever the references before it.
+    #[test]
+    fn long_gaps_end_as_if_every_frame_were_inferred() {
+        for poc_type in [0, 1, 2] {
+            for refs in [1, 2, 4] {
+                for (long_term, sparse) in [(false, false), (true, false), (false, true)] {
+                    let mut sps = sps(poc_type, refs, refs.min(2));
+                    sps.gaps_in_frame_num_value_allowed_flag = true;
+                    // MaxFrameNum 64.
+                    sps.log2_max_frame_num_minus4 = 2;
+                    sps.offset_for_ref_frame = vec![2, 4, 6];
+                    for before in 1..6 {
+                        for frame_num in 0..64 {
+                            let mut dpb = Dpb::new();
+                            dpb.configure(&sps);
+                            decode(&mut dpb, &sps, &header(SliceType::I, 0, 0, idr()), 0);
+                            if long_term && refs > 1 {
+                                dpb.frames[0].reference = Reference::LongTerm(0);
+                            }
+                            for n in 1..=before {
+                                let h =
+                                    header(SliceType::P, n, 2 * n, Some(Marking::SlidingWindow));
+                                decode(&mut dpb, &sps, &h, n);
+                            }
+                            if sparse {
+                                // Only the IDR picture and the last one, as operation 1 leaves
+                                // them: an old number the gap may come round to.
+                                for frame in &mut dpb.frames {
+                                    if frame.frame_num != 0 && frame.frame_num != before {
+                                        frame.reference = Reference::Unused;
+                                    }
+                                }
+                                dpb.remove_unneeded();
+                            }
+                            if frame_num == before {
+                                continue;
+                            }
+                            let mut whole = Dpb {
+                                frames: dpb.frames.clone(),
+                                order: dpb.order.clone(),
+                                ..dpb
+                            };
+                            let (mut out, mut whole_out) = (Vec::new(), Vec::new());
+                            dpb.fill_gap(&sps, frame_num, &mut out).unwrap();
+                            let mut unused = (before + 1) % 64;
+                            while unused != frame_num {
+                                whole.infer_frame(&sps, unused, &mut whole_out).unwrap();
+                                unused = (unused + 1) % 64;
+                            }
+                            let case = (poc_type, refs, long_term, sparse, before, frame_num);
+                            assert_eq!(out, whole_out, "{case:?}");
+                            assert_eq!(format!("{dpb:?}"), format!("{whole:?}"), "{case:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

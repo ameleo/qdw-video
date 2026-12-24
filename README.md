@@ -103,6 +103,10 @@ guest. The stream is read and the reference pictures derived here, from Rec. ITU
 lets it (at once when its VUI says nothing is reordered). After a lost picture, the pictures
 that need it are refused until the next IDR picture: the caller asks for a keyframe.
 
+The stream may come from anyone: each call takes one access unit, with one picture, so that a
+few bytes cannot decode to gigabytes. A picture of more slices than macroblocks, a PPS past
+4 kB and a format the GPU's profile does not take, at any IDR picture, are errors.
+
 ```rust
 use qdw_video_vaapi::H264Decoder;
 

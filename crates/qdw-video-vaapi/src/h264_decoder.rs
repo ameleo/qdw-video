@@ -25,6 +25,10 @@ pub struct DecodedFrame {
     pub data: Vec<u8>,
 }
 
+/// The longest PPS kept, in bytes of RBSP. One without slice groups, which are refused, takes
+/// about 1 kB with every scaling list sent.
+const MAX_PPS: usize = 4096;
+
 /// The VA-API profile that decodes the stream of `sps`, among those the GPU has: each
 /// profile's streams are also streams of the next (A.2.1.1, A.2.2, A.2.4).
 fn va_profile(display: &Display, sps: &Sps) -> Result<sys::VAProfile> {
@@ -116,12 +120,17 @@ impl Session {
         })
     }
 
-    /// Whether the pictures of `sps` are decoded as those of this session.
+    /// Whether the pictures of `sps` are decoded as those of this session: everything
+    /// [`va_profile`] checks, and what the surfaces are made from.
     fn fits(&self, sps: &Sps) -> bool {
         let same = |sps: &Sps| {
             (
                 sps.profile_idc,
                 sps.constraint_flags,
+                sps.chroma_format_idc,
+                sps.bit_depth_luma_minus8,
+                sps.bit_depth_chroma_minus8,
+                sps.qpprime_y_zero_transform_bypass_flag,
                 sps.coded_size(),
                 sps.dpb_size(),
             )
@@ -167,6 +176,8 @@ struct Picture {
     current: Current,
     pps: Pps,
     surface: usize,
+    /// Its slices so far.
+    slices: u32,
     /// The buffers of the picture, then those of each slice, in order.
     buffers: Vec<Buffer>,
 }
@@ -180,6 +191,8 @@ pub struct H264Decoder {
     session: Option<Session>,
     dpb: Dpb<usize>,
     picture: Option<Picture>,
+    /// The access unit being decoded has begun its picture: it has no other.
+    begun: bool,
     /// A picture was lost or could not be decoded: nothing is decoded until an IDR picture.
     lost: bool,
     /// The pictures output during the call, read back as soon as they are, before their
@@ -224,18 +237,24 @@ impl H264Decoder {
             session: None,
             dpb: Dpb::new(),
             picture: None,
+            begun: false,
             lost: true,
             frames: Vec::new(),
         })
     }
 
     /// Decode an access unit in the byte stream format (annex B): the pictures it lets out,
-    /// in output order. Each call is taken as whole access units: the last picture is decoded
-    /// before it returns.
+    /// in output order. It is a whole one: its picture is decoded before the call returns.
+    ///
+    /// An access unit has one primary coded picture (3.1): a second one is an error. A picture
+    /// that repeats the one before takes about ten bytes, and megabytes once decoded: a sender
+    /// could otherwise have a small unit fill the memory. For the same reason, a picture of
+    /// more slices than macroblocks and a PPS longer than any the decoder uses are errors.
     ///
     /// After an error, of the stream or of the GPU, the pictures that refer to what was
     /// lost are refused until an IDR picture comes: ask the sender for a keyframe.
     pub fn decode(&mut self, access_unit: &[u8]) -> Result<Vec<DecodedFrame>> {
+        self.begun = false;
         let decoded = nal_units(access_unit)
             .try_for_each(|unit| self.unit(unit))
             .and_then(|()| self.end_picture());
@@ -282,6 +301,9 @@ impl H264Decoder {
             }
             nal_type::PPS => {
                 let rbsp = unit.rbsp();
+                if rbsp.len() > MAX_PPS {
+                    return Err(Error::Stream(format!("a PPS of {} bytes", rbsp.len())));
+                }
                 let (id, _) = Pps::ids(&rbsp)?;
                 self.pps.insert(id, rbsp);
             }
@@ -336,15 +358,29 @@ impl H264Decoder {
             None => true,
         };
         if first {
-            self.end_picture()?;
+            if self.begun {
+                return Err(Error::Stream("an access unit of several pictures".into()));
+            }
+            self.begun = true;
             self.begin_picture(&sps, &pps, header.clone(), unit.nal_ref_idc, idr)?;
         }
         let surfaces = self.session_surfaces();
         let picture = self.picture.as_mut().expect("a picture was begun");
         let session = self.session.as_ref().expect("a picture has a session");
-        // 7.4.1.2.4: the slices of a picture refer to the same parameter sets.
-        if pps.pic_parameter_set_id != picture.pps.pic_parameter_set_id {
-            return Err(Error::Stream("a picture of two PPS".into()));
+        // 7.4.1.2.1: the content of the active parameter sets does not change within a picture.
+        // This slice was read with the last ones received: with a larger SPS, its first
+        // macroblock could be past the surface.
+        if sps != session.sps || pps != picture.pps {
+            return Err(Error::Stream(
+                "parameter sets changed within a picture".into(),
+            ));
+        }
+        // A slice has a macroblock at least (7.3.4), which no other slice has.
+        picture.slices += 1;
+        if picture.slices > session.sps.width_in_mbs() * session.sps.frame_height_in_mbs() {
+            return Err(Error::Stream(
+                "a picture of more slices than macroblocks".into(),
+            ));
         }
         let lists = self.dpb.reference_lists(&sps, &header, &picture.current)?;
         let parameters = slice_parameters(unit, &header, &sps, &surfaces, &lists);
@@ -449,6 +485,7 @@ impl H264Decoder {
             current,
             pps: pps.clone(),
             surface,
+            slices: 0,
             buffers,
         });
         Ok(())

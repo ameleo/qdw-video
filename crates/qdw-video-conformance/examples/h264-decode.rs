@@ -13,13 +13,16 @@ fn main() {
     let stream = std::fs::read(input).expect("the stream");
     let mut decoder = qdw_video_vaapi::H264Decoder::open(None).expect("a decoder");
     let started = std::time::Instant::now();
-    let mut frames = match decoder.decode(&stream) {
-        Ok(frames) => frames,
-        Err(error) => {
-            eprintln!("{error}");
-            std::process::exit(1);
+    let mut frames = Vec::new();
+    for unit in qdw_video_conformance::h264_access_units(&stream) {
+        match decoder.decode(&unit) {
+            Ok(pictures) => frames.extend(pictures),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
         }
-    };
+    }
     frames.extend(decoder.flush().expect("the last pictures"));
     let elapsed = started.elapsed();
     let mut file = std::io::BufWriter::new(std::fs::File::create(output).expect("the output"));
