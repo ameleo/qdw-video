@@ -349,6 +349,50 @@ pub fn decoders(codec: Codec) -> &'static [&'static str] {
     }
 }
 
+/// The access units of an H.264 byte stream (7.4.1.2.3): each begins with the delimiter,
+/// parameter sets, SEI or units of types 14 to 18 before its first slice, or else with that
+/// slice, whose first_mb_in_slice is 0 (ue(v) 0 is the bit 1). For streams without arbitrary
+/// slice order nor redundant pictures (every profile of Annex A but Baseline and Extended), nor
+/// prefix NAL units (type 14) between the slices of a picture (SVC, MVC).
+pub fn h264_access_units(stream: &[u8]) -> Vec<Vec<u8>> {
+    let mut starts = Vec::new();
+    // Within the units that come before a picture's slice.
+    let mut prefix = false;
+    let mut at = 0;
+    while let Some(found) = stream[at..].windows(3).position(|w| w == [0, 0, 1]) {
+        let start = at + found;
+        let nal_type = stream.get(start + 3).map_or(0, |byte| byte & 0x1f);
+        // A four-byte start code begins with the zero before it.
+        let begin = if start > 0 && stream[start - 1] == 0 {
+            start - 1
+        } else {
+            start
+        };
+        match nal_type {
+            6..=9 | 14..=18 => {
+                if !prefix {
+                    starts.push(begin);
+                }
+                prefix = true;
+            }
+            1 | 5 => {
+                let first_slice = stream.get(start + 4).is_some_and(|byte| byte & 0x80 != 0);
+                if first_slice && !prefix {
+                    starts.push(begin);
+                }
+                prefix = false;
+            }
+            _ => {}
+        }
+        at = start + 3;
+    }
+    starts.push(stream.len());
+    starts
+        .windows(2)
+        .map(|w| stream[w[0]..w[1]].to_vec())
+        .collect()
+}
+
 /// Whether an encoded frame is a keyframe, read from its bytes, as the encoders here write
 /// their streams: for HEVC, an access unit of an IRAP picture (NAL unit types 16 to 23,
 /// H.265 table 7-1); for AV1, a temporal unit whose frame header has `frame_type` KEY_FRAME
@@ -430,6 +474,20 @@ mod tests {
         assert_eq!(keyframe(Codec::Vp9, &[0b1010_0010]), Ok(true));
         assert_eq!(keyframe(Codec::Vp9, &[0b1010_0110]), Ok(false));
         assert!(keyframe(Codec::Vp9, &[0]).is_err());
+    }
+
+    #[test]
+    fn h264_streams_are_cut_in_access_units() {
+        let (sps, pps, sei) = ([0, 0, 0, 1, 0x67, 1], [0, 0, 1, 0x68, 2], [0, 0, 1, 6, 3]);
+        // The first slice of a picture (first_mb_in_slice 0), then another of it.
+        let (first, second) = ([0, 0, 1, 0x65, 0x88], [0, 0, 1, 0x65, 0x48]);
+        let units = [
+            [&sps[..], &pps, &first, &second].concat(),
+            [&first[..], &second].concat(),
+            [&sei[..], &first].concat(),
+        ];
+        assert_eq!(h264_access_units(&units.concat()), units);
+        assert!(h264_access_units(&[]).is_empty());
     }
 
     #[test]
