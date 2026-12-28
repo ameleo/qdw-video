@@ -352,6 +352,25 @@ impl Surface {
         Arc::ptr_eq(&self.display, display)
     }
 
+    /// Copy the pixels to `target`, a surface of the same size and format, on the GPU, and
+    /// wait for the copy.
+    pub fn copy_to(&self, target: &Surface) -> Result<()> {
+        let object = |surface: &Surface| sys::VACopyObject {
+            obj_type: sys::VACopyObjectSurface,
+            object: sys::_VACopyObject__bindgen_ty_1 {
+                surface_id: surface.id,
+            },
+            ..Default::default()
+        };
+        let (mut to, mut from) = (object(target), object(self));
+        // VA_EXEC_SYNC and VA_EXEC_MODE_DEFAULT, both 0: the engine is the driver's choice.
+        let option = sys::VACopyOption { value: 0 };
+        // SAFETY: both objects name live surfaces.
+        let status = unsafe { sys::vaCopy(self.display.raw, &mut to, &mut from, option) };
+        check("vaCopy", status)?;
+        target.sync()
+    }
+
     /// Wait until what was rendered to the surface is done.
     pub fn sync(&self) -> Result<()> {
         // SAFETY: our surface.

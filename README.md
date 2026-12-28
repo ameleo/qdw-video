@@ -48,7 +48,9 @@ encoder.set_bitrate(6_000_000)?;
 | VP9 | VA-API, low-power encoder | 4:2:0, 4:4:4 | 8 bits | the driver's | libvpx, FFmpeg |
 | VP9 | CPU, libvpx (`CpuEncoder`) | 4:2:0, 4:4:4 | 8 bits | libvpx's | libvpx, FFmpeg |
 
-On the GPU, a frame in a DMA-BUF (`Encoder::import`) is read by the GPU where it is; a frame in memory is copied to GPU memory first. Either is
+On the GPU, a frame in a DMA-BUF (`Encoder::import`) is read by the GPU where it is; a linear
+one whose rows are not of whole 64 bytes is first copied, by the GPU, as Intel's video
+processing misreads such rows. A frame in memory is copied to GPU memory first. Either is
 converted to YUV by the GPU's video processing (BT.601, limited range), then coded. On the
 CPU, the conversion is the same, on several threads.
 

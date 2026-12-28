@@ -48,6 +48,11 @@ unsafe impl Ioctl for Create {
 
 /// A DMA-BUF holding `pixels`, padded to whole pages; `None` without udmabuf.
 fn udmabuf(pixels: &[u8]) -> Option<(OwnedFd, u32)> {
+    shared(pixels).map(|(buffer, size, _)| (buffer, size))
+}
+
+/// The same, with the memory it exports, to change the picture.
+fn shared(pixels: &[u8]) -> Option<(OwnedFd, u32, OwnedFd)> {
     use rustix::fs::{MemfdFlags, SealFlags};
     let size = pixels.len().next_multiple_of(4096);
     let memfd =
@@ -71,7 +76,7 @@ fn udmabuf(pixels: &[u8]) -> Option<(OwnedFd, u32)> {
     });
     // SAFETY: the ioctl and its argument match, see `Create`.
     let buffer = unsafe { rustix::ioctl::ioctl(&device, create) }.ok()?;
-    Some((buffer, size as u32))
+    Some((buffer, size as u32, memfd))
 }
 
 fn encode(codec: Codec, width: u32, height: u32) {
@@ -136,12 +141,67 @@ fn av1() {
     encode(Codec::Av1, 1920, 1080);
 }
 
+/// Rows as long as their pixels, not of whole 64 bytes (6872, 6880, 5464 and 5472 here), as a
+/// Windows guest's come from DXVK.
+#[test]
+fn unaligned_rows() {
+    for codec in [Codec::Hevc, Codec::Av1] {
+        for (width, height) in [(1718, 1304), (1720, 1304), (1366, 768), (1368, 768)] {
+            encode(codec, width, height);
+        }
+    }
+}
+
+/// With such rows too, each frame is the buffer as it is then, not as it was imported.
+#[test]
+fn unaligned_rows_follow_the_buffer() {
+    let (width, height) = (1366, 768);
+    let Some(mut encoder) = common::encoder(Settings::new(Codec::Hevc, 20_000_000)) else {
+        return;
+    };
+    let frames = [picture(width, height, 0), picture(width, height, 40)];
+    assert_ne!(frames[0], frames[1]);
+    let Some((fd, size, memory)) = shared(&frames[0]) else {
+        eprintln!("skipped: no udmabuf");
+        return;
+    };
+    let frame = encoder
+        .import(&DmaBuf {
+            fd: fd.as_fd(),
+            size,
+            fourcc: u32::from_le_bytes(*b"XR24"),
+            modifier: 0,
+            offset: 0,
+            stride: width * 4,
+            width,
+            height,
+            bottom_up: false,
+        })
+        .unwrap();
+    let mut stream = Vec::new();
+    for pixels in &frames {
+        let written = rustix::io::pwrite(&memory, pixels, 0).unwrap();
+        assert_eq!(written, pixels.len());
+        stream.extend(encoder.encode_imported(&frame, true).unwrap().data);
+    }
+    let Some(pictures) = decoded(&stream, "hevc", "hevc", (width, height), false, false) else {
+        eprintln!("no ffmpeg: the stream is not decoded");
+        return;
+    };
+    check_quality(&frames, &pictures, (width, height), false, 40.0);
+}
+
 /// A picture whose rows go from the bottom, as an OpenGL texture of QEMU's, is encoded the
 /// right way up: imported, the GPU's video processing turns it over; in memory, the copy to
 /// the GPU does.
 #[test]
 fn bottom_up_pictures() {
-    let (width, height) = (320, 240);
+    bottom_up(320, 240);
+    // Rows of 5464 bytes, not of whole 64 bytes.
+    bottom_up(1366, 768);
+}
+
+fn bottom_up(width: u32, height: u32) {
     let pixels = picture(width, height, 0);
     let flipped: Vec<u8> = pixels
         .chunks_exact(width as usize * 4)

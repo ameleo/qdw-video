@@ -77,6 +77,9 @@ pub struct DmaBuf<'a> {
 /// mind.
 pub struct Imported {
     surface: va::Surface,
+    /// The copy the video processing reads instead, for rows it misreads (see
+    /// [`misread_rows`]).
+    aligned: Option<va::Surface>,
     format: PixelFormat,
     width: u32,
     height: u32,
@@ -98,6 +101,14 @@ fn single_plane(modifier: u64) -> bool {
     modifier == LINEAR
         || INTEL_TILED.contains(&modifier)
         || (modifier >> 56 == AMD >> 56 && modifier & AMD_DCC == 0)
+}
+
+/// Whether the GPU's video processing misreads rows of `stride` bytes. Intel's reads linear
+/// pictures in rows of whole 64 bytes only: its driver imports any other without an error,
+/// then each row is read further off than the one before. Only its copy (`vaCopy`) follows
+/// such rows. Guests make them: DXVK's linear images have rows as long as their pixels.
+fn misread_rows(modifier: u64, stride: u32) -> bool {
+    modifier == 0 && !stride.is_multiple_of(64)
 }
 
 /// The pixel format and libva's format of a DRM format (drm_fourcc.h names the bytes of a
@@ -274,7 +285,9 @@ impl Encoder {
         self.display.vendor()
     }
 
-    /// Import a DMA-BUF, to encode it with [`Encoder::encode_imported`].
+    /// Import a DMA-BUF, to encode it with [`Encoder::encode_imported`]. The GPU reads it
+    /// where it is, except a linear one whose rows are not of whole 64 bytes: the GPU copies
+    /// that one first, at each frame.
     pub fn import(&self, buffer: &DmaBuf<'_>) -> Result<Imported> {
         let (format, fourcc) = drm_format(buffer.fourcc).ok_or_else(|| {
             Error::Frame(format!(
@@ -312,8 +325,23 @@ impl Encoder {
             buffer.offset,
             buffer.stride,
         )?;
+        let aligned = if misread_rows(buffer.modifier, buffer.stride) {
+            let aligned = va::Surface::new(
+                &self.display,
+                va::sys::VA_RT_FORMAT_RGB32,
+                fourcc,
+                buffer.width,
+                buffer.height,
+            )?;
+            // Copied at each frame; once here, for a driver that cannot to say so now.
+            surface.copy_to(&aligned)?;
+            Some(aligned)
+        } else {
+            None
+        };
         Ok(Imported {
             surface,
+            aligned,
             format,
             width: buffer.width,
             height: buffer.height,
@@ -324,11 +352,16 @@ impl Encoder {
     /// Encode an imported DMA-BUF as it is now, as [`VideoEncoder::encode`] does a frame.
     pub fn encode_imported(&mut self, frame: &Imported, keyframe: bool) -> Result<Packet> {
         let session = self.session(frame.format, frame.width, frame.height)?;
-        session.converter.convert_surface(
-            &frame.surface,
-            frame.bottom_up,
-            session.codec.input(),
-        )?;
+        let source = match &frame.aligned {
+            Some(aligned) => {
+                frame.surface.copy_to(aligned)?;
+                aligned
+            }
+            None => &frame.surface,
+        };
+        session
+            .converter
+            .convert_surface(source, frame.bottom_up, session.codec.input())?;
         session.codec.encode(keyframe)
     }
 
@@ -378,6 +411,14 @@ impl VideoEncoder for Encoder {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rows_the_video_processing_misreads() {
+        assert!(!super::misread_rows(0, 1728 * 4));
+        assert!(super::misread_rows(0, 1718 * 4));
+        // A tiled picture's rows are the driver's.
+        assert!(!super::misread_rows(0x0100_0000_0000_0009, 1718 * 4));
+    }
+
     #[test]
     fn modifiers_read_as_one_plane() {
         assert!(super::single_plane(0));
